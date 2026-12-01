@@ -959,6 +959,11 @@ pub struct Session {
     pub session_view_sort_desc: bool,
     /// Full SQL text of the highlighted F2 row (loaded on demand).
     pub plan_sql_text: Option<String>,
+    /// Persistent load failure for the highlighted F2 row (e.g. idle session
+    /// with no SQL_ID). Kept so the SQL pane can show a stable message
+    /// instead of flickering between "Loading…" and the placeholder, and so
+    /// `poll_f2` does not retry the same row on every frame.
+    pub plan_sql_error: Option<String>,
     /// Which session `plan_sql_text`/`plan_result` belong to (`"<sid> <user>"`).
     pub plan_for: Option<String>,
     /// Last explain plan output for the highlighted F2 row.
@@ -1712,6 +1717,7 @@ impl Session {
             session_view_sort_col: None,
             session_view_sort_desc: false,
             plan_sql_text: None,
+            plan_sql_error: None,
             plan_for: None,
             plan_result: None,
             plan_scroll: 0,
@@ -3397,6 +3403,7 @@ impl SessionManager {
             s.session_view_sort_col = None;
             s.session_view_sort_desc = false;
             s.plan_sql_text = None;
+            s.plan_sql_error = None;
             s.plan_for = None;
             s.plan_result = None;
             s.plan_scroll = 0;
@@ -3423,10 +3430,28 @@ impl SessionManager {
         if next != self.sessions[idx].session_view_cursor {
             self.sessions[idx].session_view_cursor = next;
             self.load_selected_sql();
-        } else if self.sessions[self.active_idx].plan_sql_text.is_none()
-            && !self.sessions[self.active_idx].sql_loading
-        {
-            self.load_selected_sql();
+        } else {
+            // Cursor didn't move (already at top/bottom): only reload when we
+            // have neither text nor a recorded failure for this row and no
+            // load is in flight. Without the `plan_for` guard an idle session
+            // (no SQL_ID) would reload on every key press, and without the
+            // error guard `poll_f2` would retry it on every frame.
+            let (has_text, has_error, loading, already_for_row) = {
+                let sess = &self.sessions[self.active_idx];
+                let label = self
+                    .visible_session_list()
+                    .get(sess.session_view_cursor)
+                    .map(|info| format!("{} {}", info.sid, info.username));
+                (
+                    sess.plan_sql_text.is_some(),
+                    sess.plan_sql_error.is_some(),
+                    sess.sql_loading,
+                    label.as_ref() == sess.plan_for.as_ref(),
+                )
+            };
+            if !has_text && !has_error && !loading && !already_for_row {
+                self.load_selected_sql();
+            }
         }
     }
 
@@ -3450,6 +3475,7 @@ impl SessionManager {
             let idx = self.active_idx;
             let s = &mut self.sessions[idx];
             s.plan_sql_text = None;
+            s.plan_sql_error = None;
             s.plan_result = None;
             s.plan_for = None;
             return;
@@ -3459,6 +3485,7 @@ impl SessionManager {
         let Some(conn) = self.active_connection() else {
             let sess = &mut self.sessions[idx];
             sess.plan_sql_text = None;
+            sess.plan_sql_error = Some("Not connected. Use Ctrl+O to connect.".into());
             sess.plan_result = None;
             sess.plan_for = Some(label);
             sess.set_status("No SQL text: Not connected. Use Ctrl+O to connect.".to_string());
@@ -3477,6 +3504,7 @@ impl SessionManager {
             sess.sql_scroll = 0;
             sess.plan_result = None;
             sess.plan_sql_text = None;
+            sess.plan_sql_error = None;
             sid = sess.id;
         }
         let tx = self.f2sql_tx.clone();
@@ -3496,6 +3524,11 @@ impl SessionManager {
     pub fn explain_selected(&mut self) {
         let idx = self.active_idx;
         if self.sessions[idx].plan_sql_text.is_none() {
+            // Idle rows (no SQL_ID) record `plan_sql_error`: do not loop back
+            // into `load_selected_sql` — there is nothing to EXPLAIN.
+            if self.sessions[idx].plan_sql_error.is_some() {
+                return;
+            }
             if !self.sessions[idx].sql_loading {
                 self.load_selected_sql();
                 self.sessions[self.active_idx]
@@ -3570,12 +3603,36 @@ impl SessionManager {
             self.clamp_session_cursor(idx);
         }
         // If the list just arrived and no SQL is loaded yet, load it.
+        // Guarded by `plan_for`: idle rows (no SQL_ID) resolve to an error
+        // which leaves `plan_sql_text` as None — without the label check we
+        // would spawn a failing load on every frame and the SQL/plan panes
+        // would flicker between "Loading…" states. A row is only (re)loaded
+        // when the highlight points at a label we have not attempted yet
+        // (or after an explicit `r`/`R`, which clears `plan_for`).
         let need_sql = {
             let sess = &self.sessions[self.active_idx];
-            sess.mode == SessionMode::SessionView
-                && !sess.session_list_cache.is_empty()
-                && sess.plan_sql_text.is_none()
-                && !sess.sql_loading
+            if sess.mode != SessionMode::SessionView
+                || sess.session_list_cache.is_empty()
+                || sess.plan_sql_text.is_some()
+                || sess.sql_loading
+            {
+                false
+            } else if sess.plan_sql_error.is_some() {
+                // A recorded failure for this exact row: stay stable until
+                // the cursor moves or the user retries with `r`.
+                let cur_label = self
+                    .visible_session_list()
+                    .get(sess.session_view_cursor)
+                    .map(|info| format!("{} {}", info.sid, info.username));
+                cur_label.as_ref() != sess.plan_for.as_ref()
+            } else {
+                let cur_label = self
+                    .visible_session_list()
+                    .get(sess.session_view_cursor)
+                    .map(|info| format!("{} {}", info.sid, info.username));
+                // First load (`plan_for` None) or highlight moved to a new row.
+                sess.plan_for.is_none() || cur_label.as_ref() != sess.plan_for.as_ref()
+            }
         };
         if need_sql {
             self.load_selected_sql();
@@ -3598,9 +3655,13 @@ impl SessionManager {
             sess.sql_scroll = 0;
             sess.plan_result = None;
             match msg.result {
-                Ok(text) => sess.plan_sql_text = Some(text),
+                Ok(text) => {
+                    sess.plan_sql_text = Some(text);
+                    sess.plan_sql_error = None;
+                }
                 Err(e) => {
                     sess.plan_sql_text = None;
+                    sess.plan_sql_error = Some(e.clone());
                     sess.set_status(format!("No SQL text: {}", e));
                 }
             }

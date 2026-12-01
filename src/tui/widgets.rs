@@ -2521,17 +2521,23 @@ fn render_f2_sql(session: &Session, focused: bool, maximized: bool, f: &mut Fram
             }
         }
     };
-    let sql_text = if session.sql_loading {
-        "⟳ Loading SQL…"
+    let (sql_text, sql_style) = if session.sql_loading {
+        ("⟳ Loading SQL…".to_string(), Style::default().fg(Color::White))
+    } else if let Some(text) = session.plan_sql_text.as_deref() {
+        (text.to_string(), Style::default().fg(Color::White))
+    } else if let Some(err) = session.plan_sql_error.as_deref() {
+        // Idle sessions (no SQL_ID) keep a stable message here instead of
+        // flickering between "Loading…" and the generic placeholder.
+        (format!("-- No current SQL: {}", err), Style::default().fg(Color::DarkGray))
     } else {
-        session
-            .plan_sql_text
-            .as_deref()
-            .unwrap_or("↑/↓ selects a session · its SQL loads here · Enter runs EXPLAIN")
+        (
+            "↑/↓ selects a session · its SQL loads here · Enter runs EXPLAIN".to_string(),
+            Style::default().fg(Color::White),
+        )
     };
     let inner_w = area.width.saturating_sub(2) as usize;
     let view_h = area.height.saturating_sub(2) as usize;
-    let lines = wrap_sql_lines(sql_text, inner_w);
+    let lines = wrap_sql_lines(&sql_text, inner_w);
     let max_scroll = lines.len().saturating_sub(view_h);
     let skip = session.sql_scroll.min(max_scroll);
     let visible: Vec<Line> = lines
@@ -2541,7 +2547,7 @@ fn render_f2_sql(session: &Session, focused: bool, maximized: bool, f: &mut Fram
         .map(Line::from)
         .collect();
     let sql_para = Paragraph::new(visible)
-        .style(Style::default().fg(Color::White))
+        .style(sql_style)
         .block(
             Block::default()
                 .title(sql_title)
@@ -2573,12 +2579,16 @@ fn render_plan_pane(session: &Session, focused: bool, maximized: bool, f: &mut F
             .border_style(Style::default().fg(f2_border(focused)))
     };
     let Some(qr) = session.plan_result.as_ref() else {
-        let msg = if session.plan_loading {
-            "⟳ Running EXPLAIN…"
+        let msg: String = if session.plan_loading {
+            "⟳ Running EXPLAIN…".to_string()
         } else if session.sql_loading {
-            "⟳ Loading SQL first…"
+            "⟳ Loading SQL first…".to_string()
+        } else if let Some(err) = session.plan_sql_error.as_deref() {
+            // Idle row: EXPLAIN has nothing to run on — keep it stable so
+            // the pane does not flicker back to "Loading SQL first…".
+            format!("No SQL to EXPLAIN (idle): {}", err)
         } else {
-            "Press Enter to EXPLAIN the SQL above."
+            "Press Enter to EXPLAIN the SQL above.".to_string()
         };
         let p = Paragraph::new(msg)
             .style(Style::default().fg(Color::DarkGray))
@@ -2628,6 +2638,24 @@ fn render_plan_pane(session: &Session, focused: bool, maximized: bool, f: &mut F
 
 fn render_f2_plan(session: &Session, focused: bool, maximized: bool, f: &mut Frame, area: Rect) {
     render_plan_pane(session, focused, maximized, f, area);
+}
+
+/// One-line TLS capability notice for the F1 help popup. Green/gray when TLS
+/// works; bright red when the runtime cannot build a TLS connector (missing
+/// libssl/libcrypto or broken CA store) so users know `require` will fail.
+fn tls_help_line() -> Line<'static> {
+    match crate::db::postgres::tls_unavailable_reason() {
+        None => Line::from(Span::styled(
+            "    TLS status: available (vendored OpenSSL; system libssl/libcrypto not required)",
+            Style::default().fg(Color::DarkGray),
+        )),
+        Some(reason) => Line::from(Span::styled(
+            format!("    TLS status: NOT SUPPORTED — {}", reason),
+            Style::default()
+                .fg(Color::Red)
+                .add_modifier(Modifier::BOLD),
+        )),
+    }
 }
 
 fn help_lines() -> Vec<Line<'static>> {
@@ -2707,6 +2735,7 @@ fn help_lines() -> Vec<Line<'static>> {
         Line::from("  Ctrl+O              Open connection dialog (Type/Host/Port/Service|DB/User/Password)"),
         Line::from("    in dialog: Tab/Up/Down fields · Alt+N/P cycle config.yml saved connections · -c/--connection NAME picks one"),
         Line::from("    Postgres TLS: PGSSLMODE=require (FROG_SSLMODE alias; disable|prefer|allow|require|verify-ca|verify-full)"),
+        tls_help_line(),
         Line::from("  F1                  This help screen"),
         Line::from("  F2                  Session browser — pick a session, Enter/e shows EXPLAIN plan"),
         Line::from("    in sessions: ↑/↓ pick · r reload SQL · R/F5 refresh · a ACTIVE-only filter · s cycle sort col · S direction"),
@@ -2886,6 +2915,27 @@ pub fn render_connection_dialog(session: &Session, f: &mut Frame, area: Rect) {
         ),
         Style::default().fg(Color::DarkGray),
     )));
+    // TLS capability hint (red when the runtime cannot do TLS, e.g. missing
+    // libssl/libcrypto): Postgres `require` will fail, use `disable`.
+    // Shown for Postgres only — Oracle uses its own client libraries.
+    if dlg.db_type == DbType::Postgres {
+        match crate::db::postgres::tls_unavailable_reason() {
+            None => {
+                lines.push(Line::from(Span::styled(
+                    " TLS: available (PGSSLMODE=require supported) ",
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+            Some(reason) => {
+                lines.push(Line::from(Span::styled(
+                    format!(" TLS NOT SUPPORTED: {} ", reason),
+                    Style::default()
+                        .fg(Color::Red)
+                        .add_modifier(Modifier::BOLD),
+                )));
+            }
+        }
+    }
 
     if session.connecting {
         lines.push(Line::from(Span::styled(

@@ -1,6 +1,6 @@
 [package]
 name = "frog"
-version = "0.12.1"
+version = "0.12.2"
 edition = "2021"
 description = "Terminal Oracle client - inspired by Toad, tmux, btop"
 
@@ -11,7 +11,13 @@ clap = { version = "4", features = ["derive", "env"] }
 oracle = { version = "0.6", features = ["chrono"] }
 postgres = "0.19"
 postgres-native-tls = "0.5"
-native-tls = "0.2"
+# `vendored` statically links OpenSSL so the binary starts even when the
+# host is missing libssl/libcrypto (common on minimal DB servers). Without
+# it the dynamic loader refuses to start frog at all. TLS then works via
+# the bundled BoringSSL/OpenSSL; if TLS init still fails at runtime the UI
+# reports it (red help + dialog hint) and `require` fails with a clear error
+# while plaintext (`disable`) keeps working.
+native-tls = { version = "0.2", features = ["vendored"] }
 dirs = "5"
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"

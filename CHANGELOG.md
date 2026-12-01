@@ -2,6 +2,27 @@
 
 All notable changes to frog are documented here.
 
+## [0.12.2] - 2026-12-01
+
+### Fixed
+- `F2` session browser no longer flickers on sessions without `SQL_ID`
+  (idle sessions): the Current-SQL and Explain panes previously bounced
+  between `Loading…` states because every frame retried the failing load.
+  The failed row is now recorded (`plan_sql_error`) and auto-load is guarded
+  by the row label, so idle rows show a stable `-- No current SQL: …` /
+  `No SQL to EXPLAIN (idle): …` message until the cursor moves or `r` retries.
+- Postgres TLS no longer requires system `libssl`/`libcrypto` to start:
+  `native-tls` now builds with `vendored`, so the binary has no dynamic
+  `libssl.so`/`libcrypto.so` dependency and starts on minimal servers.
+  TLS works via the bundled OpenSSL; if connector init still fails, `require`
+  reports `TLS not supported on this system (libssl/libcrypto missing…)`
+  while plaintext (`disable`) keeps working.
+
+### Added
+- TLS capability notice in the UI (red when unsupported): new line in the
+  `F1` help popup and a hint in the `Ctrl+O` Postgres connection dialog
+  showing `TLS status: available` or bold-red `TLS NOT SUPPORTED — …`.
+
 ## [0.12.1] - 2026-11-28
 
 ### Fixed

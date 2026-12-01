@@ -42,6 +42,58 @@ fn sslmode_fallback_allowed(mode: &str) -> bool {
     matches!(mode, "prefer" | "allow" | "prefer-verify")
 }
 
+/// Whether this build can initiate TLS at all. With the `vendored` feature
+/// the binary starts even when the host lacks libssl/libcrypto; this probes
+/// the actual connector construction so a broken TLS stack degrades to a
+/// clear error instead of a panic. Cached after the first probe.
+pub fn tls_available() -> bool {
+    tls_unavailable_reason().is_none()
+}
+
+/// Human reason when [`tls_available`] is false (e.g. missing system
+/// libssl/libcrypto or a broken CA store). `None` means TLS is usable.
+pub fn tls_unavailable_reason() -> Option<String> {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Option<String>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| match native_tls::TlsConnector::new() {
+            Ok(_) => None,
+            Err(e) => {
+                let msg = e.to_string();
+                let lower = msg.to_lowercase();
+                if lower.contains("ssl")
+                    || lower.contains("crypto")
+                    || lower.contains("tls")
+                    || lower.contains("openssl")
+                {
+                    Some(format!(
+                        "TLS not supported on this system (libssl/libcrypto missing or unusable: {}). Plaintext connections still work; PGSSLMODE=require will fail.",
+                        msg
+                    ))
+                } else {
+                    Some(format!(
+                        "TLS unavailable (connector init failed: {}). Plaintext connections still work.",
+                        msg
+                    ))
+                }
+            }
+        })
+        .clone()
+}
+
+/// Build a TLS connector with a hint that names the missing system libs when
+/// that is the cause, so `PGSSLMODE=require` failures are actionable.
+fn make_tls_connector() -> anyhow::Result<postgres_native_tls::MakeTlsConnector> {
+    match native_tls::TlsConnector::new() {
+        Ok(inner) => Ok(postgres_native_tls::MakeTlsConnector::new(inner)),
+        Err(e) => Err(anyhow::anyhow!(
+            "TLS not supported on this system (libssl/libcrypto missing or unusable: {}). \
+             Install OpenSSL/CA certificates or use PGSSLMODE=disable for plaintext.",
+            e
+        )),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PgTxAction {
     ExplicitBegin,
@@ -331,12 +383,7 @@ impl PgConnection {
             })?;
             (client, false)
         } else {
-            let mk_tls = || {
-                let inner = native_tls::TlsConnector::new()
-                    .map_err(|e| anyhow::anyhow!("TLS connector setup failed: {}", e))?;
-                Ok::<_, anyhow::Error>(postgres_native_tls::MakeTlsConnector::new(inner))
-            };
-            match cfg.connect(mk_tls()?) {
+            match cfg.connect(make_tls_connector()?) {
                 Ok(client) => (client, true),
                 Err(e) if sslmode_fallback_allowed(&mode) => {
                     let client = cfg.connect(postgres::NoTls).map_err(|e2| {
@@ -1708,9 +1755,7 @@ impl DbConnection for PgConnection {
     }
     fn cancel_query(&self) -> anyhow::Result<()> {
         if self.use_tls {
-            let inner = native_tls::TlsConnector::new()
-                .map_err(|e| anyhow::anyhow!("TLS connector setup failed: {}", e))?;
-            let connector = postgres_native_tls::MakeTlsConnector::new(inner);
+            let connector = make_tls_connector()?;
             self.cancel_token
                 .cancel_query(connector)
                 .map_err(|e| anyhow::anyhow!("{}", e))

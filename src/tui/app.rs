@@ -3581,10 +3581,15 @@ impl App {
                 // Manual list refresh (auto-refresh interval is configurable,
                 // see --session-refresh-secs / FROG_SESSION_REFRESH_SECS).
                 // Clear SQL so the fresh list auto-loads the cursor row's SQL
-                // when it arrives (see poll_f2).
+                // when it arrives (see poll_f2). `plan_for`/`plan_sql_error`
+                // are cleared too so the guarded auto-load in `poll_f2`
+                // treats this as "never attempted" instead of "already failed
+                // for this row" (idle sessions would otherwise stay empty).
                 {
                     let s = self.session_manager.active_session_mut();
                     s.plan_sql_text = None;
+                    s.plan_sql_error = None;
+                    s.plan_for = None;
                     s.plan_result = None;
                 }
                 self.session_manager.refresh_session_list();
@@ -3593,6 +3598,8 @@ impl App {
                 {
                     let s = self.session_manager.active_session_mut();
                     s.plan_sql_text = None;
+                    s.plan_sql_error = None;
+                    s.plan_for = None;
                     s.plan_result = None;
                 }
                 self.session_manager.refresh_session_list();
@@ -3664,7 +3671,15 @@ impl App {
 
     fn session_sql_max_scroll(&self) -> usize {
         let sess = self.session_manager.active_session();
-        let text = sess.plan_sql_text.as_deref().unwrap_or("");
+        let owned;
+        let text = if let Some(t) = sess.plan_sql_text.as_deref() {
+            t
+        } else if let Some(e) = sess.plan_sql_error.as_deref() {
+            owned = format!("-- No current SQL: {}", e);
+            &owned
+        } else {
+            ""
+        };
         let width = self.session_sql_area.width.saturating_sub(2) as usize;
         let height = self.session_sql_area.height.saturating_sub(2) as usize;
         wrap_sql_lines(text, width).len().saturating_sub(height)
