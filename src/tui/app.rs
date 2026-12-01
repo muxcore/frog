@@ -47,6 +47,22 @@ impl Drop for TerminalGuard {
         restore_terminal_state(self.keyboard_enhanced);
     }
 }
+
+/// Raise SIGTSTP to suspend to the shell. Stubbed out under `cfg(test)`
+/// so unit tests exercising the Ctrl+Z binding never stop the test runner,
+/// and on non-Unix targets (Windows has no SIGTSTP) so the crate still
+/// builds there.
+#[cfg(all(not(test), unix))]
+fn raise_sigtstp() {
+    // SAFETY: `raise(SIGTSTP)` is async-signal-safe; the process stops here
+    // until `fg`/`bg` continues it.
+    unsafe {
+        libc::raise(libc::SIGTSTP);
+    }
+}
+
+#[cfg(any(test, not(unix)))]
+fn raise_sigtstp() {}
 #[derive(Debug, Clone, Default)]
 struct CopyOutcome {
     /// arboard reached the OS clipboard (X11/Wayland/macOS/Windows).
@@ -418,6 +434,11 @@ pub struct App {
     maximized_box: Option<MaximizedBox>,
     active_window: ActiveWindow,
     result_format: ResultFormat,
+    /// Excel-style transpose of the result viewer: first column holds the
+    /// original column names, following columns hold Row 1..N (loaded rows
+    /// only). Toggled with Alt+T / `:transpose`; render, copy, search and
+    /// mouse mapping all read through `Session::displayed_results`.
+    transpose_results: bool,
     tabs_area: Rect,
     editor_area: Rect,
     results_area: Rect,
@@ -432,13 +453,13 @@ pub struct App {
     /// F12 DB explorer: which pane has focus (Tab toggles Tree/Detail).
     explorer_focus: ExplorerPane,
     /// F12 DB explorer: only the focused pane fills the view
-    /// (Ctrl+Z / F11 toggles, same as the query tab and F2).
+    /// (F11 toggles, same as the query tab and F2).
     explorer_maximized: bool,
     /// F12 DB explorer: tree share of the split as a % (25..85).
     explorer_split_pct: u16,
     /// F2 session viewer: top list height as % of the view (15..85).
     /// Grown/shrunk with Alt+Up/Down while the List pane is focused
-    /// (Ctrl+Z zooms any pane like the query tab).
+    /// (F11 zooms any pane like the query tab).
     session_list_pct: u16,
     /// F2 session viewer: middle SQL pane height in rows (3..30).
     /// Grown/shrunk with Alt+Up/Down while SQL (or Plan, inversely) is
@@ -448,7 +469,7 @@ pub struct App {
     /// Controls the maximize target and the highlighted border.
     session_view_focus: SessionViewPane,
     /// F2 session viewer: when set, only this pane fills the view
-    /// (toggled with Ctrl+Z / F11, same as the query tab).
+    /// (toggled with F11, same as the query tab).
     session_view_maximized: Option<SessionViewPane>,
     /// Last F2 layout areas (for click-to-focus + splitter drag hit-testing).
     session_view_area: Rect,
@@ -461,7 +482,7 @@ pub struct App {
     last_explorer_click: Option<(usize, Instant)>,
     /// F6 Performance dashboard: focused pane (`Queries`, `Results`, `Sql`).
     perf_focus: PerfPane,
-    /// F6 Performance dashboard: whether the focused pane is maximized (`Ctrl+Z`/`F11`).
+    /// F6 Performance dashboard: whether the focused pane is maximized (`F11`).
     perf_maximized: bool,
     /// F6 Performance dashboard: left query list width share as % (22..65).
     perf_split_pct: u16,
@@ -484,6 +505,18 @@ pub struct App {
     selecting_editor: bool,
     /// Whether a left-button table drag is currently building a cell selection.
     selecting_table: bool,
+    /// Emacs-style `Ctrl+X` prefix: set by `Ctrl+X`, consumed by the next
+    /// key (`Ctrl+F` open, `Ctrl+S` save, `Ctrl+W` save-as, `Ctrl+N` new,
+    /// `Ctrl+C`/`Ctrl+Q` quit, `Ctrl+G`/Esc cancel). Shown in the status
+    /// message while armed so the modal state is visible.
+    pending_ctrl_x: bool,
+    /// Two-step quit when any tab holds unsaved file work: first `Ctrl+Q`
+    /// arms `(time)`, second within 5s quits without saving.
+    pending_quit: Option<Instant>,
+    /// Two-step discard guard for `:e`/`:new`/`Ctrl+X Ctrl+F/N` when the
+    /// active buffer is dirty: first attempt arms `(session_id, time)`,
+    /// second within 5s discards. Prevents one keystroke losing file work.
+    pending_discard: Option<(usize, Instant)>,
     /// Frog's own copy buffer: every in-app copy lands here too, so paste
     /// works even when the OS clipboard is unreachable. Typical over SSH:
     /// the copy rides OSC52 to the *local* terminal, but arboard can only
@@ -631,6 +664,7 @@ impl App {
             maximized_box: None,
             active_window: ActiveWindow::Editor,
             result_format: ResultFormat::default(),
+            transpose_results: false,
             tabs_area: Rect::default(),
             editor_area: Rect::default(),
             results_area: Rect::default(),
@@ -667,6 +701,9 @@ impl App {
             command_confirm: None,
             selecting_editor: false,
             selecting_table: false,
+            pending_ctrl_x: false,
+            pending_quit: None,
+            pending_discard: None,
             copy_buffer: String::new(),
             clipboard: arboard::Clipboard::new().ok(),
             results_layout: ResultsLayout::default(),
@@ -967,11 +1004,12 @@ impl App {
     /// Clamp the active session's result scroll offsets to the loaded rows
     /// and columns. Runs every frame before the result viewer draws, so all
     /// three formats (Table/Markdown/ASCII) stay in range even after
-    /// overscroll, a format switch, or shrinking data.
+    /// overscroll, a format switch, transposing, or shrinking data.
     fn clamp_result_scroll(&mut self) {
+        let transpose = self.transpose_results;
         let (total_rows, total_cols) =
-            match self.session_manager.active_session().results.last() {
-                Some(qr) if !qr.is_error => (qr.rows.len(), qr.columns.len()),
+            match self.session_manager.active_session().displayed_results(transpose) {
+                Some(d) if !d.is_error => (d.rows.len(), d.columns.len()),
                 _ => return,
             };
         let s = self.session_manager.active_session_mut();
@@ -1026,6 +1064,47 @@ impl App {
         )
     }
 
+    /// Flip the Excel-style transpose of the result viewer. Dimensions
+    /// swap, so scroll offsets reset and any cell selection clears (it
+    /// belongs to the old orientation). An active Results search is
+    /// recomputed against the new orientation so highlights stay aligned.
+    fn toggle_transpose(&mut self) {
+        self.transpose_results = !self.transpose_results;
+        let on = self.transpose_results;
+        {
+            let s = self.session_manager.active_session_mut();
+            s.scroll_offset = 0;
+            s.col_scroll_offset = 0;
+            s.table_selection = None;
+        }
+        // Recompute Results matches against the new orientation so the
+        // highlight stays aligned (borrowed in two steps for the borrowck).
+        let recompute = matches!(
+            self.search.as_ref(),
+            Some(st) if st.target == SearchTarget::Results && !st.query.is_empty()
+        );
+        if recompute {
+            let query = self.search.as_ref().map(|st| st.query.clone()).unwrap_or_default();
+            let matches = self.search_compute_matches(SearchTarget::Results, &query);
+            if let Some(st) = self.search.as_mut() {
+                st.matches = matches;
+                st.current = 0;
+            }
+        }
+        let (rows, cols) = match self.session_manager.active_session().displayed_results(on) {
+            Some(d) => (d.rows.len(), d.columns.len()),
+            None => (0, 0),
+        };
+        self.session_manager.active_session_mut().set_status(if on {
+            format!(
+                "Transposed view: {} columns × {} rows (Alt+T to restore, copy follows the view)",
+                cols, rows
+            )
+        } else {
+            "Normal view restored".to_string()
+        });
+    }
+
     /// Ctrl+Y: copy the last result set (no line numbers involved — the text
     /// is built from the data, never from screen cells).
     fn copy_results_to_clipboard(&mut self) {
@@ -1037,8 +1116,12 @@ impl App {
         }
         let (text, chars) = {
             let session = self.session_manager.active_session();
-            // Unwrap is safe: emptiness checked above.
-            let last_res = session.results.last().expect("results non-empty");
+            // Unwrap is safe: emptiness checked above. Follows the
+            // transposed view when Alt+T is on, so paste matches screen.
+            let disp = session
+                .displayed_results(self.transpose_results)
+                .expect("results non-empty");
+            let last_res: &QueryRow = &disp;
             let mut text = String::new();
             match self.result_format {
                 ResultFormat::Markdown => {
@@ -1406,9 +1489,11 @@ impl App {
         let session = self.session_manager.active_session();
         match target {
             SearchTarget::Editor => find_editor_matches(&session.editor.lines, query),
-            SearchTarget::Results => match session.results.last() {
-                Some(qr) if !qr.is_error => {
-                    find_table_matches(&qr.columns, &qr.rows, query)
+            SearchTarget::Results => match session.displayed_results(self.transpose_results) {
+                // Search the displayed (possibly transposed) view so the
+                // highlight lands on the cell actually on screen.
+                Some(d) if !d.is_error => {
+                    find_table_matches(&d.columns, &d.rows, query)
                 }
                 _ => Vec::new(),
             },
@@ -1997,8 +2082,14 @@ impl App {
                         Some(r) => format!("{} [row {}]", label, r + 1),
                     }
                 } else {
+                    let disp;
                     let qr = match st.target {
-                        SearchTarget::Results => session.results.last(),
+                        // Snippet follows the displayed (possibly transposed)
+                        // view, matching the match coordinates.
+                        SearchTarget::Results => {
+                            disp = session.displayed_results(self.transpose_results);
+                            disp.as_deref()
+                        }
                         SearchTarget::PerfResults => {
                             session.perf_results.get(&session.perf_cursor)
                         }
@@ -2400,7 +2491,11 @@ impl App {
                     } else {
                         let session = self.session_manager.active_session_mut();
                         session.scroll_offset = session.scroll_offset.saturating_add(3);
-                        self.session_manager.maybe_fetch_next_page();
+                        // Transposed scrolling walks original *columns*; a
+                        // server-side row fetch would be surprising there.
+                        if !self.transpose_results {
+                            self.session_manager.maybe_fetch_next_page();
+                        }
                     }
                 }
             }
@@ -2474,7 +2569,7 @@ impl App {
             let s = self.session_manager.active_session();
             (
                 s.selected_text().is_some(),
-                s.selected_table_text().is_some(),
+                s.selected_table_text(self.transpose_results).is_some(),
             )
         };
         match copy_target_for(self.active_window, editor_sel, table_sel) {
@@ -2500,7 +2595,10 @@ impl App {
         let layout = &self.results_layout;
         let area = self.results_area;
         let session = self.session_manager.active_session();
-        let qr = session.results.last()?;
+        // Hit-test against the displayed (possibly transposed) view so the
+        // drag-selection matches the rendered geometry.
+        let disp = session.displayed_results(self.transpose_results);
+        let qr = disp.as_deref()?;
         if qr.is_error || qr.columns.is_empty() {
             return None;
         }
@@ -2538,9 +2636,10 @@ impl App {
     /// kept in Markdown view, the ASCII grid in ASCII view. Returns false
     /// when there is no (non-empty) selection.
     fn copy_table_selection(&mut self) -> bool {
+        let transpose = self.transpose_results;
         let text = {
             let session = self.session_manager.active_session();
-            let Some((header, rows)) = session.selected_table_cells() else {
+            let Some((header, rows)) = session.selected_table_cells(transpose) else {
                 return false;
             };
             match self.result_format {
@@ -2615,7 +2714,7 @@ impl App {
             if key.modifiers.contains(KeyModifiers::CONTROL)
                 && matches!(key.code, KeyCode::Char('q') | KeyCode::Char('Q'))
             {
-                self.should_quit = true;
+                self.request_quit();
                 return;
             }
             let max = self.help_max_scroll();
@@ -2656,11 +2755,23 @@ impl App {
             return;
         }
         // Never trap the user: Ctrl+Q quits from anywhere (command bar,
-        // dialogs, browsers), not just the query view.
+        // dialogs, browsers), not just the query view. Guarded when any
+        // tab holds unsaved file work (second press quits without saving).
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('q') | KeyCode::Char('Q'))
         {
-            self.should_quit = true;
+            self.request_quit();
+            return;
+        }
+        // Normal Linux job control: Ctrl+Z suspends to the shell (`fg`
+        // resumes). Raw mode disables ISIG so the key arrives as an event
+        // instead of a signal — handle it explicitly here so it works in
+        // every mode. Zoom/maximize lives on F11 in all views.
+        if key.modifiers == KeyModifiers::CONTROL
+            && matches!(key.code, KeyCode::Char('z') | KeyCode::Char('Z'))
+        {
+            self.pending_ctrl_x = false;
+            self.suspend_to_shell();
             return;
         }
         // Incremental search (Emacs I-search) takes over the key stream
@@ -2689,6 +2800,98 @@ impl App {
         if self.command_mode {
             self.handle_command_key(key);
             return;
+        }
+
+        let mode = self.session_manager.active_session().mode.clone();
+
+        // Emacs-style `Ctrl+X` file prefix (MG-flavored minimal): `Ctrl+X`
+        // arms, then `Ctrl+F` opens, `Ctrl+S` saves, `Ctrl+W` save-as,
+        // `Ctrl+N` new scratch, `Ctrl+C`/`Ctrl+Q` quit (guarded),
+        // `Ctrl+G`/Esc cancels. Placed before `Ctrl+S` I-search so the
+        // save chord wins while armed. Query view only: dialogs and
+        // browsers keep their own keys, and leaving the query view drops
+        // a stray armed prefix (e.g. after a mouse-driven mode switch).
+        if self.pending_ctrl_x && mode != SessionMode::Query {
+            self.pending_ctrl_x = false;
+        }
+        if mode == SessionMode::Query
+            && key.modifiers == KeyModifiers::CONTROL
+            && matches!(key.code, KeyCode::Char('x') | KeyCode::Char('X'))
+        {
+            self.pending_ctrl_x = true;
+            self.session_manager.active_session_mut().set_status(
+                "Ctrl+X … (Ctrl+F open · Ctrl+S save · Ctrl+W save-as · Ctrl+N new · Ctrl+G cancel)"
+                    .to_string(),
+            );
+            return;
+        }
+        if mode == SessionMode::Query && self.pending_ctrl_x {
+            let handled = match (key.modifiers, key.code) {
+                (KeyModifiers::CONTROL, KeyCode::Char('f') | KeyCode::Char('F')) => {
+                    self.open_command_bar_with("e ");
+                    true
+                }
+                (KeyModifiers::CONTROL, KeyCode::Char('s') | KeyCode::Char('S')) => {
+                    if self
+                        .session_manager
+                        .active_session()
+                        .editor
+                        .file_path
+                        .is_none()
+                    {
+                        self.open_command_bar_with("w ");
+                    } else {
+                        self.pending_ctrl_x = false;
+                        self.save_file_now(None);
+                    }
+                    true
+                }
+                (KeyModifiers::CONTROL, KeyCode::Char('w') | KeyCode::Char('W')) => {
+                    let prefill = match self
+                        .session_manager
+                        .active_session()
+                        .editor
+                        .file_display()
+                    {
+                        Some(p) => format!("w {}", p),
+                        None => "w ".to_string(),
+                    };
+                    self.open_command_bar_with(&prefill);
+                    true
+                }
+                (KeyModifiers::CONTROL, KeyCode::Char('n') | KeyCode::Char('N')) => {
+                    self.pending_ctrl_x = false;
+                    self.new_file_guarded();
+                    true
+                }
+                (KeyModifiers::CONTROL, KeyCode::Char('c') | KeyCode::Char('C'))
+                | (KeyModifiers::CONTROL, KeyCode::Char('q') | KeyCode::Char('Q')) => {
+                    self.pending_ctrl_x = false;
+                    self.request_quit();
+                    true
+                }
+                (KeyModifiers::CONTROL, KeyCode::Char('g') | KeyCode::Char('G')) => {
+                    self.pending_ctrl_x = false;
+                    self.session_manager
+                        .active_session_mut()
+                        .set_status("Ctrl+X cancelled".to_string());
+                    true
+                }
+                (KeyModifiers::NONE, KeyCode::Esc) => {
+                    self.pending_ctrl_x = false;
+                    self.session_manager
+                        .active_session_mut()
+                        .set_status("Ctrl+X cancelled".to_string());
+                    true
+                }
+                _ => false,
+            };
+            if handled {
+                return;
+            }
+            // Unrecognized chord: drop the prefix and let the key work
+            // normally instead of swallowing it.
+            self.pending_ctrl_x = false;
         }
 
         // Ctrl-S starts incremental search in the current view (editor,
@@ -2786,7 +2989,7 @@ impl App {
 
         match (key.modifiers, key.code) {
             (KeyModifiers::CONTROL, KeyCode::Char('q')) => {
-                self.should_quit = true;
+                self.request_quit();
                 return;
             }
             // Enter tmux-style command bar (Ctrl+:). Full-width '；' and
@@ -2812,13 +3015,19 @@ impl App {
                     return;
                 }
                 // Two-step close when the tab holds unsaved work: first
-                // press arms, second press within 5s closes.
-                let needs_confirm = {
+                // press arms, second press within 5s closes. Dirty file
+                // buffers always confirm (even when the SQL is whitespace),
+                // with a hint to save first.
+                let (needs_confirm, dirty) = {
                     let s = self.session_manager.active_session();
-                    !s.editor.text().trim().is_empty()
-                        || s.pending_query
-                        || s.paging
-                        || s.connecting
+                    (
+                        !s.editor.text().trim().is_empty()
+                            || s.editor.dirty
+                            || s.pending_query
+                            || s.paging
+                            || s.connecting,
+                        s.editor.dirty,
+                    )
                 };
                 if needs_confirm {
                     let now = Instant::now();
@@ -2827,7 +3036,11 @@ impl App {
                     if !armed {
                         self.pending_close_tab = Some((idx, now));
                         self.session_manager.active_session_mut().set_status(
-                            "Press Ctrl+W again to close this tab (editor has SQL)",
+                            if dirty {
+                                "Unsaved changes — press Ctrl+W again to close without saving (:w to save)"
+                            } else {
+                                "Press Ctrl+W again to close this tab (editor has SQL)"
+                            },
                         );
                         return;
                     }
@@ -2904,7 +3117,8 @@ impl App {
             }
             // NOTE: mouse toggle (Ctrl+M / Alt+M) is handled at the top of
             // handle_key so it works in every mode, even without Kitty CSI-u.
-            (KeyModifiers::CONTROL, KeyCode::Char('z')) | (KeyModifiers::NONE, KeyCode::F(11)) => {
+            // (Zoom is F11 everywhere; Ctrl+Z suspends to the shell.)
+            (KeyModifiers::NONE, KeyCode::F(11)) => {
                 self.maximized_box = match self.maximized_box {
                     None => Some(match self.active_window {
                         ActiveWindow::Editor => MaximizedBox::Editor,
@@ -2947,6 +3161,12 @@ impl App {
             }
             (KeyModifiers::CONTROL, KeyCode::Char('d')) => {
                 self.result_format = self.result_format.cycle();
+                return;
+            }
+            // Alt+T: Excel-style transpose (rows ↔ columns) of the loaded
+            // page. Copy, search and mouse selection follow the view.
+            (KeyModifiers::ALT, KeyCode::Char('t') | KeyCode::Char('T')) => {
+                self.toggle_transpose();
                 return;
             }
             (KeyModifiers::NONE, KeyCode::Tab) | (KeyModifiers::SHIFT, KeyCode::BackTab) => {
@@ -3184,7 +3404,9 @@ impl App {
                         KeyCode::Esc => {
                             // First Esc clears an active table drag-selection
                             // (and stays in Results); next Esc goes to Editor.
-                            let had_selection = session.selected_table_text().is_some();
+                            let had_selection = session
+                                .selected_table_text(self.transpose_results)
+                                .is_some();
                             session.table_selection = None;
                             if !had_selection {
                                 self.active_window = ActiveWindow::Editor;
@@ -3192,7 +3414,11 @@ impl App {
                         }
                         _ => {}
                     }
-                    if matches!(key.code, KeyCode::Down | KeyCode::PageDown) {
+                    if matches!(key.code, KeyCode::Down | KeyCode::PageDown)
+                        && !self.transpose_results
+                    {
+                        // In the transposed view Down walks original columns,
+                        // not source rows — don't trigger a page fetch.
                         self.session_manager.maybe_fetch_next_page();
                     }
                 }
@@ -3306,6 +3532,159 @@ impl App {
         }
     }
 
+    /// Suspend to the shell (normal Linux `Ctrl+Z` / `fg` job control).
+    /// Raw mode disables ISIG, so the key arrives as an event instead of a
+    /// signal: tear the terminal down by hand, stop ourselves, and re-arm
+    /// everything when `fg` resumes us. Background DB workers keep their
+    /// connections; the next loop iteration repaints fully.
+    fn suspend_to_shell(&mut self) {
+        let mut stdout = io::stdout();
+        if self.keyboard_enhanced {
+            let _ = execute!(stdout, crossterm::event::PopKeyboardEnhancementFlags);
+        }
+        let _ = execute!(
+            stdout,
+            LeaveAlternateScreen,
+            crossterm::event::DisableMouseCapture,
+            crossterm::event::DisableBracketedPaste,
+            crossterm::cursor::Show
+        );
+        let _ = disable_raw_mode();
+        raise_sigtstp();
+        // Resumed via `fg`: re-enter TUI state and force a full repaint.
+        let _ = enable_raw_mode();
+        let _ = execute!(
+            stdout,
+            EnterAlternateScreen,
+            crossterm::event::EnableBracketedPaste,
+            crossterm::cursor::Show
+        );
+        // Respect the user's Alt+M choice: a suspended session must not
+        // silently turn mouse capture back on behind their back.
+        if self.mouse_capture {
+            let _ = execute!(stdout, crossterm::event::EnableMouseCapture);
+        }
+        if self.keyboard_enhanced {
+            let _ = execute!(
+                stdout,
+                crossterm::event::PushKeyboardEnhancementFlags(
+                    crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                ),
+            );
+        }
+        self.needs_clear = true;
+    }
+
+    /// Quit with an unsaved-work guard: when any tab's editor is dirty the
+    /// first `Ctrl+Q` arms a 5s window and reports which tabs hold edits;
+    /// the second press quits without saving. Clean state quits immediately.
+    fn request_quit(&mut self) {
+        self.pending_ctrl_x = false;
+        if self.session_manager.any_dirty() {
+            let now = Instant::now();
+            let armed = matches!(self.pending_quit, Some(t) if now.duration_since(t).as_secs() < 5);
+            if !armed {
+                self.pending_quit = Some(now);
+                let tabs: Vec<String> = self
+                    .session_manager
+                    .sessions
+                    .iter()
+                    .filter(|s| s.editor.dirty)
+                    .map(|s| format!("{}", s.id))
+                    .collect();
+                self.session_manager.active_session_mut().set_status(format!(
+                    "Unsaved changes in tab(s) {} — press Ctrl+Q again to quit without saving (:w to save)",
+                    tabs.join(", ")
+                ));
+                return;
+            }
+        }
+        self.pending_quit = None;
+        self.should_quit = true;
+    }
+
+    /// Open the command bar prefilled for a file operation (`e `, `w `,
+    /// `save `). Reuses the existing single-line UI — no new popup needed.
+    fn open_command_bar_with(&mut self, prefix: &str) {
+        self.session_manager.close_completion();
+        self.command_mode = true;
+        self.command_input = prefix.to_string();
+        self.command_error = None;
+        self.command_confirm = None;
+        self.pending_ctrl_x = false;
+    }
+
+    /// Guarded file open: when the active buffer is dirty the first call
+    /// arms a 5s discard window instead of wiping edits.
+    fn open_file_guarded(&mut self, path: &str) {
+        let sid = self.session_manager.active_session().id;
+        if self.session_manager.active_session().editor.dirty {
+            let now = Instant::now();
+            let armed =
+                matches!(self.pending_discard, Some((id, t)) if id == sid && now.duration_since(t).as_secs() < 5);
+            if !armed {
+                self.pending_discard = Some((sid, now));
+                self.session_manager.active_session_mut().set_status(
+                    "Buffer has unsaved changes — repeat to discard (:w to save first)".to_string(),
+                );
+                return;
+            }
+        }
+        self.pending_discard = None;
+        match self.session_manager.editor_open_file(path) {
+            Ok(msg) => {
+                // A successful open replaces the armed-quit window: future
+                // Ctrl+Q must re-check the (now changed) dirty state.
+                self.pending_quit = None;
+                self.session_manager.active_session_mut().set_status(msg);
+            }
+            Err(e) => self.session_manager.active_session_mut().set_status(e),
+        }
+    }
+
+    /// Guarded new buffer (same discard semantics as open).
+    fn new_file_guarded(&mut self) {
+        let sid = self.session_manager.active_session().id;
+        if self.session_manager.active_session().editor.dirty {
+            let now = Instant::now();
+            let armed =
+                matches!(self.pending_discard, Some((id, t)) if id == sid && now.duration_since(t).as_secs() < 5);
+            if !armed {
+                self.pending_discard = Some((sid, now));
+                self.session_manager.active_session_mut().set_status(
+                    "Buffer has unsaved changes — repeat to discard (:w to save first)".to_string(),
+                );
+                return;
+            }
+        }
+        self.pending_discard = None;
+        self.session_manager.editor_new_file();
+        self.pending_quit = None;
+        self.session_manager
+            .active_session_mut()
+            .set_status("New scratch buffer (untitled — :w <path> to save)".to_string());
+    }
+
+    /// Save the active buffer, optionally as save-as when `path` is given.
+    /// Clears any pending discard arm for the tab on success.
+    fn save_file_now(&mut self, path: Option<&str>) {
+        match self.session_manager.editor_save_file(path) {
+            Ok(msg) => {
+                let sid = self.session_manager.active_session().id;
+                if let Some((id, _)) = self.pending_discard {
+                    if id == sid {
+                        self.pending_discard = None;
+                    }
+                }
+                // Saving invalidates an armed quit: if work remains dirty in
+                // another tab, the next Ctrl+Q must warn again.
+                self.pending_quit = None;
+                self.session_manager.active_session_mut().set_status(msg);
+            }
+            Err(e) => self.session_manager.active_session_mut().set_status(e),
+        }
+    }
+
     /// Execute a command typed into the command bar. `confirmed` is true when
     /// the user already accepted the "Run? [y/N]" prompt for this command.
     fn run_command(&mut self, cmd: &str, confirmed: bool) {
@@ -3328,6 +3707,113 @@ impl App {
             return;
         }
 
+        // File commands (MG-style minimal): `:e <path>` opens into the
+        // editor, `:w [<path>]` saves (save-as with a path), `:new` clears
+        // to a scratch buffer. `e`/`w` accept the rest of the line verbatim
+        // (paths may contain spaces); `q`/`quit` respects the dirty guard.
+        let (verb, rest) = match cmd.trim().split_once(char::is_whitespace) {
+            Some((v, r)) => (v.to_ascii_lowercase(), r.trim().to_string()),
+            None => (cmd.trim().to_ascii_lowercase(), String::new()),
+        };
+        match verb.as_str() {
+            "e" | "edit" | "open" | "r" | "read" => {
+                if rest.is_empty() {
+                    self.command_mode = true;
+                    self.command_input = cmd.to_string();
+                    self.command_error = Some("Usage: e <path>  (open a file into the editor)".into());
+                    return;
+                }
+                self.open_file_guarded(&rest);
+            }
+            "w" | "write" | "save" | "w!" => {
+                let arg = if rest.is_empty() { None } else { Some(rest.as_str()) };
+                self.save_file_now(arg);
+            }
+            "saveas" | "save-as" => {
+                if rest.is_empty() {
+                    self.command_mode = true;
+                    self.command_input = cmd.to_string();
+                    self.command_error = Some("Usage: w <path>  (save, or save-as with a path)".into());
+                    return;
+                }
+                self.save_file_now(Some(&rest));
+            }
+            "new" | "enew" => {
+                if !rest.is_empty() {
+                    self.command_mode = true;
+                    self.command_input = cmd.to_string();
+                    self.command_error = Some("Usage: new  (fresh scratch buffer)".into());
+                    return;
+                }
+                self.new_file_guarded();
+            }
+            "transpose" | "t" => {
+                match rest.to_ascii_lowercase().as_str() {
+                    "" => self.toggle_transpose(),
+                    "on" => {
+                        if !self.transpose_results {
+                            self.toggle_transpose();
+                        }
+                    }
+                    "off" => {
+                        if self.transpose_results {
+                            self.toggle_transpose();
+                        }
+                    }
+                    _ => {
+                        self.command_mode = true;
+                        self.command_input = cmd.to_string();
+                        self.command_error =
+                            Some("Usage: transpose [on|off]  (Excel-style rows↔columns)".into());
+                        return;
+                    }
+                }
+            }
+            "q" | "quit" | "wq" => {
+                if verb == "wq" {
+                    let arg = if rest.is_empty() { None } else { Some(rest.as_str()) };
+                    match self.session_manager.editor_save_file(arg) {
+                        Ok(msg) => {
+                            self.session_manager.active_session_mut().set_status(msg);
+                        }
+                        Err(e) => {
+                            self.session_manager.active_session_mut().set_status(e);
+                            return;
+                        }
+                    }
+                } else if !rest.is_empty() {
+                    self.command_mode = true;
+                    self.command_input = cmd.to_string();
+                    self.command_error = Some("Usage: q  (quit, guarded when files are dirty)".into());
+                    return;
+                }
+                self.request_quit();
+            }
+            _ => {}
+        }
+        if matches!(
+            verb.as_str(),
+            "e" | "edit"
+                | "open"
+                | "r"
+                | "read"
+                | "w"
+                | "write"
+                | "save"
+                | "saveas"
+                | "save-as"
+                | "w!"
+                | "new"
+                | "enew"
+                | "transpose"
+                | "t"
+                | "q"
+                | "quit"
+                | "wq"
+        ) {
+            return;
+        }
+
         match lower.as_str() {
             "clear" | "cls" => {
                 let session = self.session_manager.active_session_mut();
@@ -3340,7 +3826,7 @@ impl App {
                 self.command_mode = true;
                 self.command_input = cmd.to_string();
                 self.command_error = Some(format!(
-                    "Unknown command: '{}' (try @file.sql or clear)",
+                    "Unknown command: '{}' (try e <path> · w [<path>] · transpose · @file.sql · clear)",
                     cmd
                 ));
             }
@@ -3481,17 +3967,17 @@ impl App {
     /// SQL and run EXPLAIN on it.
     ///
     /// Pane layout mirrors the query tab: Tab cycles focus (List/SQL/Plan),
-    /// Ctrl+Z/F11 maximizes the focused pane, Alt+Up grows the focused pane
+    /// F11 maximizes the focused pane, Alt+Up grows the focused pane
     /// and Alt+Down shrinks it (so every pane — List, Current SQL, Plan —
     /// can be extended), Ctrl+Up/Down always sizes SQL directly, and
     /// dragging a horizontal splitter resizes with the mouse.
     fn handle_session_view(&mut self, key: event::KeyEvent) {
-        // Never trap the user: Ctrl+Q always quits.
+        // Never trap the user: Ctrl+Q always quits (guarded when files are dirty).
         if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('q') {
-            self.should_quit = true;
+            self.request_quit();
             return;
         }
-        // Focus / zoom / resize — same as the query tab (Ctrl+Z/F11,
+        // Focus / zoom / resize — same as the query tab (F11,
         // Alt+Up/Down). Checked before plain navigation because e.g.
         // Alt+Up shares KeyCode::Up with plain Up.
         match (key.modifiers, key.code) {
@@ -3510,9 +3996,8 @@ impl App {
                 }
                 return;
             }
-            (KeyModifiers::CONTROL, KeyCode::Char('z'))
-            | (KeyModifiers::CONTROL, KeyCode::Char('Z'))
-            | (KeyModifiers::NONE, KeyCode::F(11)) => {
+            // (Zoom is F11 here too; Ctrl+Z suspends to the shell.)
+            (KeyModifiers::NONE, KeyCode::F(11)) => {
                 self.session_view_maximized = match self.session_view_maximized {
                     None => Some(self.session_view_focus),
                     Some(_) => None,
@@ -3757,9 +4242,9 @@ impl App {
 
     /// F12 DB explorer: tree navigation + preview/DDL detail pane.
     fn handle_db_explorer(&mut self, key: event::KeyEvent) {
-        // Never trap the user: Ctrl+Q always quits.
+        // Never trap the user: Ctrl+Q always quits (guarded when files are dirty).
         if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('q') {
-            self.should_quit = true;
+            self.request_quit();
             return;
         }
         // Same result style switch as the main viewer: the explorer preview
@@ -3814,9 +4299,8 @@ impl App {
                 self.explorer_focus = self.explorer_focus.prev();
                 return;
             }
-            (KeyModifiers::CONTROL, KeyCode::Char('z'))
-            | (KeyModifiers::CONTROL, KeyCode::Char('Z'))
-            | (KeyModifiers::NONE, KeyCode::F(11)) => {
+            // (Zoom is F11 here too; Ctrl+Z suspends to the shell.)
+            (KeyModifiers::NONE, KeyCode::F(11)) => {
                 self.explorer_maximized = !self.explorer_maximized;
                 return;
             }
@@ -4114,7 +4598,7 @@ impl App {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
                 KeyCode::Char('q') | KeyCode::Char('Q') => {
-                    self.should_quit = true;
+                    self.request_quit();
                     return;
                 }
                 KeyCode::Char('c') | KeyCode::Char('C') => {
@@ -4346,17 +4830,14 @@ impl App {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
                 KeyCode::Char('q') | KeyCode::Char('Q') => {
-                    self.should_quit = true;
+                    self.request_quit();
                     return;
                 }
                 KeyCode::Char('d') | KeyCode::Char('D') => {
                     self.result_format = self.result_format.cycle();
                     return;
                 }
-                KeyCode::Char('z') | KeyCode::Char('Z') => {
-                    self.perf_maximized = !self.perf_maximized;
-                    return;
-                }
+                // (Zoom is F11 below; Ctrl+Z suspends to the shell.)
                 KeyCode::Char('c') | KeyCode::Char('C') => {
                     if self.session_manager.active_session().perf_loading {
                         self.session_manager.cancel_query();
@@ -5195,7 +5676,10 @@ impl App {
                         }
                     }
                     Some(MaximizedBox::Results) => {
-                        let current_res = session.results.last();
+                        // Follows the transposed view when Alt+T is on, so
+                        // the screen, clipboard, search and mouse agree.
+                        let current_res = session.displayed_results(self.transpose_results);
+                        let current_res = current_res.as_deref();
                         new_results_layout = Some(render_table(
                             session,
                             &current_res,
@@ -5233,7 +5717,8 @@ impl App {
                                 );
                             }
                         }
-                        let current_res = session.results.last();
+                        let current_res = session.displayed_results(self.transpose_results);
+                        let current_res = current_res.as_deref();
                         new_results_layout = Some(render_table(
                             session,
                             &current_res,
@@ -5821,7 +6306,24 @@ mod tests {
     }
 
     #[test]
-    fn session_view_tab_cycles_focus_and_ctrl_z_zooms() {
+    fn ctrl_z_suspends_instead_of_zooming() {
+        // Ctrl+Z is normal Linux job control (fg resumes); zoom lives on F11.
+        // `raise_sigtstp` is a no-op under cfg(test) so this is safe here.
+        let mut app = test_app();
+        app.show_startup_help = false;
+        app.pending_ctrl_x = true;
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('z')));
+        assert!(!app.should_quit);
+        assert!(!app.pending_ctrl_x);
+        assert!(app.needs_clear);
+        // Uppercase variant behaves the same.
+        app.needs_clear = false;
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('Z')));
+        assert!(app.needs_clear);
+    }
+
+    #[test]
+    fn session_view_tab_cycles_focus_and_f11_zooms() {
         let mut app = test_app();
         assert_eq!(app.session_view_focus, SessionViewPane::List);
         app.handle_session_view(key(KeyModifiers::NONE, KeyCode::Tab));
@@ -5832,7 +6334,7 @@ mod tests {
         assert_eq!(app.session_view_focus, SessionViewPane::Sql);
 
         assert_eq!(app.session_view_maximized, None);
-        app.handle_session_view(key(KeyModifiers::CONTROL, KeyCode::Char('z')));
+        app.handle_session_view(key(KeyModifiers::NONE, KeyCode::F(11)));
         assert_eq!(app.session_view_maximized, Some(SessionViewPane::Sql));
         app.handle_session_view(key(KeyModifiers::NONE, KeyCode::F(11)));
         assert_eq!(app.session_view_maximized, None);
@@ -5919,7 +6421,7 @@ mod tests {
     }
 
     #[test]
-    fn explorer_tab_cycles_focus_and_ctrl_z_zooms() {
+    fn explorer_tab_cycles_focus_and_f11_zooms() {
         let mut app = test_app();
         assert_eq!(app.explorer_focus, ExplorerPane::Tree);
         app.handle_db_explorer(key(KeyModifiers::NONE, KeyCode::Tab));
@@ -5930,7 +6432,7 @@ mod tests {
         assert_eq!(app.explorer_focus, ExplorerPane::Detail);
 
         assert!(!app.explorer_maximized);
-        app.handle_db_explorer(key(KeyModifiers::CONTROL, KeyCode::Char('z')));
+        app.handle_db_explorer(key(KeyModifiers::NONE, KeyCode::F(11)));
         assert!(app.explorer_maximized);
         app.handle_db_explorer(key(KeyModifiers::NONE, KeyCode::F(11)));
         assert!(!app.explorer_maximized);
@@ -6154,6 +6656,246 @@ mod tests {
         assert!(app.command_error.is_none());
         app.handle_key(key(KeyModifiers::NONE, KeyCode::Esc));
         assert!(!app.command_mode);
+    }
+
+    #[test]
+    fn file_commands_open_save_new_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("frog_test_cmd_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.sql");
+        std::fs::write(&file, "select 1;\n").unwrap();
+
+        let mut app = test_app();
+        app.show_startup_help = false;
+        // `:e <path>` loads and is clean.
+        app.run_command(&format!("e {}", file.display()), false);
+        assert_eq!(
+            app.session_manager.active_session().editor.text(),
+            "select 1;\n"
+        );
+        assert!(!app.session_manager.active_session().editor.dirty);
+
+        // Typing dirties the buffer.
+        app.session_manager
+            .active_session_mut()
+            .editor
+            .insert_char('x');
+        assert!(app.session_manager.active_session().editor.dirty);
+
+        // `:w` saves back to the same path and clears dirty.
+        app.run_command("w", false);
+        assert!(!app.session_manager.active_session().editor.dirty);
+        assert!(std::fs::read_to_string(&file).unwrap().contains('x'));
+
+        // `:w <other>` is save-as and adopts the path.
+        let other = dir.join("b.sql");
+        app.run_command(&format!("w {}", other.display()), false);
+        assert!(other.exists());
+        assert_eq!(
+            app.session_manager
+                .active_session()
+                .editor
+                .file_path
+                .as_ref()
+                .unwrap(),
+            &other
+        );
+
+        // `:new` on a clean buffer resets without prompting.
+        app.run_command("new", false);
+        assert_eq!(app.session_manager.active_session().editor.text(), "");
+        assert!(app.session_manager.active_session().editor.file_path.is_none());
+
+        // Missing arg keeps the bar open with usage.
+        app.run_command("e", false);
+        assert!(app.command_mode);
+        assert!(app.command_error.as_deref().unwrap_or("").contains("Usage"));
+
+        // Quit command via bar respects the dirty guard.
+        app.run_command("new", false);
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Esc)); // close bar
+        app.session_manager.active_session_mut().editor.insert_char('z');
+        assert!(app.session_manager.active_session().editor.dirty);
+        app.run_command("q", false);
+        assert!(!app.should_quit);
+        app.run_command("q", false);
+        assert!(app.should_quit);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ctrl_x_prefix_opens_save_and_quit_guards() {
+        let mut app = test_app();
+        app.show_startup_help = false;
+        // Arm the prefix.
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('x')));
+        assert!(app.pending_ctrl_x);
+        // Ctrl+G cancels.
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('g')));
+        assert!(!app.pending_ctrl_x);
+
+        // Ctrl+X Ctrl+F opens the command bar prefilled with `e `.
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('x')));
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('f')));
+        assert!(app.command_mode);
+        assert_eq!(app.command_input, "e ");
+
+        // Ctrl+X Ctrl+S on untitled opens `w ` instead of erroring.
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Esc));
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('x')));
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('s')));
+        assert!(app.command_mode);
+        assert_eq!(app.command_input, "w ");
+
+        // Stray keys don't get swallowed: prefix drops, key works normally.
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Esc));
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('x')));
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Up));
+        assert!(!app.pending_ctrl_x);
+    }
+
+    #[test]
+    fn close_tab_and_quit_respect_dirty_buffers() {
+        let mut app = test_app();
+        app.show_startup_help = false;
+        app.session_manager.add_session();
+        app.session_manager.active_session_mut().editor.insert_char('q');
+        // First Ctrl+W arms with a save hint, second closes.
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('w')));
+        assert!(app
+            .session_manager
+            .active_session()
+            .status_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("Unsaved"));
+        let before = app.session_manager.sessions.len();
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('w')));
+        assert_eq!(app.session_manager.sessions.len(), before - 1);
+
+        // Quit arms once, then quits.
+        app.session_manager.active_session_mut().editor.insert_char('z');
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('q')));
+        assert!(!app.should_quit);
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('q')));
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn ctrl_x_prefix_is_query_view_only() {
+        let mut app = test_app();
+        app.show_startup_help = false;
+        // Ctrl+X in another view (Help/F2/F6/F12/dialog) must not arm the
+        // file prefix — those views keep their own keys.
+        app.session_manager.active_session_mut().mode = SessionMode::Help;
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('x')));
+        assert!(!app.pending_ctrl_x);
+        // Armed in the query view…
+        app.session_manager.active_session_mut().mode = SessionMode::Query;
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('x')));
+        assert!(app.pending_ctrl_x);
+        // …and dropped as soon as the view changes (e.g. a mouse click).
+        app.session_manager.active_session_mut().mode = SessionMode::Help;
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Down));
+        assert!(!app.pending_ctrl_x);
+    }
+
+    fn sample_results() -> crate::db::connection::QueryRow {
+        crate::db::connection::QueryRow {
+            columns: vec!["A".into(), "B".into()],
+            rows: vec![
+                vec!["a1".into(), "b1".into()],
+                vec!["a2".into(), "b2".into()],
+                vec!["a3".into(), "b3".into()],
+            ],
+            truncated: false,
+            elapsed_ms: 3,
+            is_error: false,
+            error_msg: None,
+            rows_affected: None,
+            page_offset: 0,
+            page_size: 100,
+            byte_count: 12,
+            total_fetched: 3,
+        }
+    }
+
+    #[test]
+    fn alt_t_toggles_transpose_and_resets_view_state() {
+        let mut app = test_app();
+        app.show_startup_help = false;
+        app.session_manager.active_session_mut().results.push(sample_results());
+        // Scroll away and select something, then transpose.
+        {
+            let s = app.session_manager.active_session_mut();
+            s.scroll_offset = 2;
+            s.col_scroll_offset = 1;
+            s.table_selection = Some(TableSelection {
+                anchor_row: Some(0),
+                anchor_col: 0,
+                cursor_row: Some(1),
+                cursor_col: 1,
+            });
+        }
+        app.handle_key(key(KeyModifiers::ALT, KeyCode::Char('t')));
+        assert!(app.transpose_results);
+        let s = app.session_manager.active_session();
+        assert_eq!((s.scroll_offset, s.col_scroll_offset), (0, 0));
+        assert!(s.table_selection.is_none());
+        assert!(s
+            .status_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("Transposed"));
+        // Displayed dims are swapped: 2 cols x 3 rows -> 4 cols x 2 rows.
+        let d = s.displayed_results(app.transpose_results).unwrap();
+        assert_eq!(d.columns, vec!["Column", "Row 1", "Row 2", "Row 3"]);
+        assert_eq!(d.rows.len(), 2);
+        // Toggle back restores the raw view.
+        app.handle_key(key(KeyModifiers::ALT, KeyCode::Char('T')));
+        assert!(!app.transpose_results);
+        let d = app
+            .session_manager
+            .active_session()
+            .displayed_results(app.transpose_results)
+            .unwrap();
+        assert_eq!(d.columns, vec!["A", "B"]);
+    }
+
+    #[test]
+    fn transpose_command_toggles_and_accepts_on_off() {
+        let mut app = test_app();
+        app.show_startup_help = false;
+        app.run_command("transpose", false);
+        assert!(app.transpose_results);
+        app.run_command("transpose off", false);
+        assert!(!app.transpose_results);
+        app.run_command("transpose on", false);
+        assert!(app.transpose_results);
+        app.run_command("t", false);
+        assert!(!app.transpose_results);
+        // Bad arg keeps the bar open with usage.
+        app.run_command("transpose sideways", false);
+        assert!(app.command_mode);
+        assert!(app.command_error.as_deref().unwrap_or("").contains("Usage"));
+    }
+
+    #[test]
+    fn transpose_copy_follows_the_view() {
+        let mut app = test_app();
+        app.show_startup_help = false;
+        app.session_manager.active_session_mut().results.push(sample_results());
+        app.transpose_results = true;
+        // Whole-table copy (Ctrl+Y path) uses transposed headers.
+        let disp = app
+            .session_manager
+            .active_session()
+            .displayed_results(true)
+            .unwrap();
+        assert_eq!(disp.columns[0], "Column");
+        assert_eq!(disp.rows[0], vec!["A", "a1", "a2", "a3"]);
     }
 
     #[test]

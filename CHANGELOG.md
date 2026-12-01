@@ -2,6 +2,45 @@
 
 All notable changes to frog are documented here.
 
+## [0.13.0] - 2026-12-01
+
+### Added
+- SQL editor file open/save: `Ctrl+X Ctrl+F` open, `Ctrl+X Ctrl+S` save,
+  `Ctrl+X Ctrl+W` save-as, `Ctrl+X Ctrl+N` new scratch buffer (or the
+  command bar: `e <path>`, `w [<path>]`, `saveas <path>`, `new`, `wq`).
+  The editor title, tab and status bar show the file name, and dirty buffers
+  get a `*` marker. Saves are atomic (temp + rename), write through symlinks
+  and preserve the original file mode; files over 2 MB and binary files are
+  rejected with a clear message.
+- Unsaved-work guards: `Ctrl+Q` and `Ctrl+W` ask for a second press when any
+  tab is dirty, and `:e`/`:new` require a repeat press before discarding.
+- Excel-style result transpose: `Alt+T` or `:transpose [on|off]` shows the
+  original column names down the first column and each loaded row as a
+  subsequent column (`Column | Row 1 | Row 2 …`). It uses only rows already
+  loaded from memory; existing scroll clamping handles very wide tables.
+  Render (all three formats), `Ctrl+Y`, drag-selection copy, `Ctrl+S` search
+  and mouse hit-testing all follow the transposed view.
+
+### Changed
+- `Ctrl+Z` is now normal Linux job control: it suspends frog to the shell
+  (`fg` resumes; raw mode is torn down and restored around the stop).
+  Zoom/maximize is `F11` in every view (query, F2, F6, F12).
+- Result search and copy follow the displayed orientation, so highlights and
+  clipboard text always match the screen after a transpose.
+
+### Fixed
+- The `Ctrl+X` file prefix is ignored outside the query view, so it can no
+  longer wipe the editor from F1/F2/F6/F12, the DDL view or a dialog.
+- Resuming after `Ctrl+Z` respects the user's `Alt+M` choice instead of
+  silently re-enabling mouse capture.
+- Scrolling a transposed result no longer triggers hidden server-side page
+  fetches (`Ctrl+F` still pages explicitly).
+- Transposed paging keeps the source `page_offset`/`page_size`, so the
+  "load more" footer and `[END]` indicator stay accurate.
+- `:w!` is a normal force-save (previously it demanded a path like save-as).
+- A pending second `Ctrl+Q`/`Ctrl+W` confirmation is cleared by a successful
+  save/open/new, so later quits always re-check the dirty state.
+
 ## [0.12.2] - 2026-12-01
 
 ### Fixed

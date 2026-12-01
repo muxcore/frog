@@ -291,6 +291,14 @@ pub struct SqlEditor {
     pub scroll_offset: usize,
     /// Horizontal scroll in display cells (for lines wider than the pane).
     pub col_offset: usize,
+    /// File this buffer was opened from / will save to (`:e`, `Ctrl+X Ctrl+F`).
+    /// `None` = scratch buffer (never saved). Shown in the editor title,
+    /// tab and status bar; `dirty` drives the `*` marker and quit guards.
+    pub file_path: Option<PathBuf>,
+    /// True after any user edit since the last open/save. Set in `push_undo`
+    /// (every mutating method funnels through it) and in `undo`/`redo`;
+    /// cleared by `load_file_text` / `mark_saved` / `new_file`.
+    pub dirty: bool,
     undo_stack: Vec<(Vec<String>, usize, usize)>,
     redo_stack: Vec<(Vec<String>, usize, usize)>,
 }
@@ -393,6 +401,8 @@ impl SqlEditor {
             cursor_col: 0,
             scroll_offset: 0,
             col_offset: 0,
+            file_path: None,
+            dirty: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
@@ -409,6 +419,7 @@ impl SqlEditor {
             self.undo_stack.remove(0);
         }
         self.redo_stack.clear();
+        self.dirty = true;
     }
 
     /// Undo the last edit (Alt+Z). Returns true when something changed.
@@ -425,6 +436,7 @@ impl SqlEditor {
         self.cursor_row = row.min(self.lines.len().saturating_sub(1));
         self.cursor_col = col;
         self.snap_cursor_to_char_boundary();
+        self.dirty = true;
         true
     }
 
@@ -442,7 +454,67 @@ impl SqlEditor {
         self.cursor_row = row.min(self.lines.len().saturating_sub(1));
         self.cursor_col = col;
         self.snap_cursor_to_char_boundary();
+        self.dirty = true;
         true
+    }
+
+    /// Replace the whole buffer with file content: parks the cursor at the
+    /// top, drops undo history (fresh baseline) and marks the buffer clean.
+    /// Newlines are normalized (`\r\n`, lone `\r` -> `\n`).
+    pub fn load_file_text(&mut self, path: PathBuf, text: &str) {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        self.lines = normalized.split('\n').map(|s| s.to_string()).collect();
+        if self.lines.is_empty() {
+            self.lines.push(String::new());
+        }
+        self.cursor_row = 0;
+        self.cursor_col = 0;
+        self.scroll_offset = 0;
+        self.col_offset = 0;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.file_path = Some(path);
+        self.dirty = false;
+    }
+
+    /// Fresh scratch buffer (used by `:new` / `Ctrl+X Ctrl+N`): clears the
+    /// undo baseline, drops any file association and marks the buffer clean
+    /// (an empty untitled buffer is not "unsaved work").
+    pub fn new_file(&mut self) {
+        self.lines = vec![String::new()];
+        self.cursor_row = 0;
+        self.cursor_col = 0;
+        self.scroll_offset = 0;
+        self.col_offset = 0;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.file_path = None;
+        self.dirty = false;
+    }
+
+    /// Mark the buffer clean after a successful save (and optionally adopt
+    /// a new path for save-as).
+    pub fn mark_saved(&mut self, path: Option<PathBuf>) {
+        if let Some(p) = path {
+            self.file_path = Some(p);
+        }
+        self.dirty = false;
+    }
+
+    /// Short label for titles/status: basename if a file is attached,
+    /// otherwise the fallback (usually "untitled").
+    pub fn file_name(&self) -> Option<String> {
+        self.file_path.as_ref().and_then(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+        })
+    }
+
+    /// Full path for titles/status, lossy-decoded.
+    pub fn file_display(&self) -> Option<String> {
+        self.file_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
     }
 
     fn is_word_char(c: char) -> bool {
@@ -1596,12 +1668,36 @@ impl Session {
         true
     }
 
+    /// Displayed view of the last result set: borrowed as-is normally,
+    /// or an owned Excel-style transposition when `transpose` is on (first
+    /// column holds the original column names, following columns hold
+    /// Row 1..N). Render, copy, search and mouse hit-testing all go through
+    /// this so the transposed screen, clipboard and highlights agree.
+    /// Error/empty results are always borrowed (nothing to transpose).
+    pub fn displayed_results(&self, transpose: bool) -> Option<std::borrow::Cow<'_, QueryRow>> {
+        let qr = self.results.last()?;
+        if !transpose || qr.is_error || qr.columns.is_empty() {
+            return Some(std::borrow::Cow::Borrowed(qr));
+        }
+        Some(std::borrow::Cow::Owned(transpose_query_row(qr)))
+    }
+
     /// Header + data rows of the current table selection (owned, clamped
     /// to the data). The basis for every copy format: TSV keeps them raw,
     /// Markdown/ASCII go through their (escaping, padding) renderers.
-    pub fn selected_table_cells(&self) -> Option<(Vec<String>, Vec<Vec<String>>)> {
+    /// When `transpose` is on the selection coordinates are resolved
+    /// against the transposed (Excel-style) view, so copy matches the
+    /// screen.
+    pub fn selected_table_cells(&self, transpose: bool) -> Option<(Vec<String>, Vec<Vec<String>>)> {
         let sel = self.table_selection?;
-        let qr = self.results.last()?;
+        let owned;
+        let qr = match (transpose, self.results.last()) {
+            (true, Some(qr)) if !qr.is_error && !qr.columns.is_empty() => {
+                owned = transpose_query_row(qr);
+                &owned
+            }
+            (_, qr) => qr?,
+        };
         if qr.is_error || qr.columns.is_empty() {
             return None;
         }
@@ -1627,9 +1723,10 @@ impl Session {
     /// selection. Selecting the header row copies just the column names;
     /// otherwise the header of the selected columns plus the data rows.
     /// Raw cell values — just columns and content, no box
-    /// borders — like the Table branch of Ctrl+Y.
-    pub fn selected_table_text(&self) -> Option<String> {
-        let (header, rows) = self.selected_table_cells()?;
+    /// borders — like the Table branch of Ctrl+Y. Follows the transposed
+    /// view when `transpose` is on.
+    pub fn selected_table_text(&self, transpose: bool) -> Option<String> {
+        let (header, rows) = self.selected_table_cells(transpose)?;
         let mut out = header.join("\t");
         for row in &rows {
             out.push('\n');
@@ -1766,6 +1863,50 @@ impl Session {
             perf_loading: false,
             perf_latest_seq: Arc::new(AtomicU64::new(0)),
         }
+    }
+}
+
+/// Excel-style transpose of a loaded result page: the first column holds
+/// the original column names, each following column holds one original
+/// row (`Row 1`..`Row N`). Only loaded rows are transposed (further pages
+/// stay on the server until fetched); ragged cells become empty strings.
+/// Pure and unit-tested — the viewer, clipboard, search and mouse mapping
+/// share it via `Session::displayed_results`.
+pub fn transpose_query_row(qr: &QueryRow) -> QueryRow {
+    let n_rows = qr.rows.len();
+    let mut columns = Vec::with_capacity(n_rows + 1);
+    columns.push("Column".to_string());
+    for i in 0..n_rows {
+        columns.push(format!("Row {}", i + 1));
+    }
+    let mut rows = Vec::with_capacity(qr.columns.len());
+    let mut byte_count = 0usize;
+    for (ci, name) in qr.columns.iter().enumerate() {
+        byte_count += name.len();
+        let mut out = Vec::with_capacity(n_rows + 1);
+        out.push(name.clone());
+        for row in &qr.rows {
+            let cell = row.get(ci).cloned().unwrap_or_default();
+            byte_count += cell.len();
+            out.push(cell);
+        }
+        rows.push(out);
+    }
+    let n_trows = rows.len();
+    QueryRow {
+        columns,
+        rows,
+        truncated: qr.truncated,
+        elapsed_ms: qr.elapsed_ms,
+        is_error: false,
+        error_msg: None,
+        rows_affected: None,
+        // Keep the raw paging fields: Ctrl+F still pages the source rows
+        // (which become displayed *columns* when transposed).
+        page_offset: qr.page_offset,
+        page_size: qr.page_size,
+        byte_count,
+        total_fetched: n_trows,
     }
 }
 
@@ -2153,6 +2294,144 @@ impl SessionManager {
         if let Some(conn) = map.remove(&removed_id) {
             let _ = conn.close();
         }
+    }
+
+    /// Largest file the SQL editor will open (2 MB). Bigger files are
+    /// rejected with a hint to use an external editor — `SqlEditor` keeps
+    /// full undo snapshots per keystroke, so huge files would balloon memory.
+    pub const MAX_EDITOR_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+    /// Expand `~` and resolve a user-typed file path against the current
+    /// working directory. Returns an absolute-ish `PathBuf` for storage.
+    pub fn expand_editor_path(raw: &str) -> PathBuf {
+        let t = raw.trim();
+        let expanded = if let Some(rest) = t.strip_prefix("~/").or_else(|| t.strip_prefix("~\\")) {
+            match dirs::home_dir() {
+                Some(h) => h.join(rest),
+                None => PathBuf::from(t),
+            }
+        } else if t == "~" {
+            dirs::home_dir().unwrap_or_else(|| PathBuf::from(t))
+        } else {
+            PathBuf::from(t)
+        };
+        if expanded.is_absolute() {
+            expanded
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&expanded))
+                .unwrap_or(expanded)
+        }
+    }
+
+    /// True when any tab holds unsaved editor work (quit/close guard).
+    pub fn any_dirty(&self) -> bool {
+        self.sessions.iter().any(|s| s.editor.dirty)
+    }
+
+    /// Open `raw` into the active tab's editor: size cap, binary (NUL)
+    /// rejection, UTF-8 lossy decode, CRLF normalization. Marks the buffer
+    /// clean with the resolved path on success.
+    pub fn editor_open_file(&mut self, raw: &str) -> Result<String, String> {
+        let path = Self::expand_editor_path(raw);
+        let meta = std::fs::metadata(&path)
+            .map_err(|e| format!("Cannot open '{}': {}", path.display(), e))?;
+        if !meta.is_file() {
+            return Err(format!("Cannot open '{}': not a file", path.display()));
+        }
+        if meta.len() > Self::MAX_EDITOR_FILE_BYTES {
+            return Err(format!(
+                "Cannot open '{}': {} bytes exceeds {} MB limit (use an external editor)",
+                path.display(),
+                meta.len(),
+                Self::MAX_EDITOR_FILE_BYTES / (1024 * 1024)
+            ));
+        }
+        let bytes = std::fs::read(&path)
+            .map_err(|e| format!("Cannot open '{}': {}", path.display(), e))?;
+        if bytes.contains(&0) {
+            return Err(format!(
+                "Cannot open '{}': binary file (NUL byte found)",
+                path.display()
+            ));
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let line_count = text.lines().count().max(1);
+        let sess = &mut self.sessions[self.active_idx];
+        sess.editor.load_file_text(path.clone(), &text);
+        sess.editor_selection = None;
+        sess.completion = None;
+        Ok(format!(
+            "Opened '{}' ({} lines, {} bytes)",
+            path.display(),
+            line_count,
+            bytes.len()
+        ))
+    }
+
+    /// Save the active editor: with `Some(raw)` this is save-as (adopts the
+    /// new path); with `None` it reuses the buffer's path or errors when the
+    /// buffer never had one (`:w <path>` needed). Creates missing parent
+    /// directories and writes atomically (temp + rename) where possible.
+    pub fn editor_save_file(&mut self, raw: Option<&str>) -> Result<String, String> {
+        let target: PathBuf = match raw {
+            Some(r) if !r.trim().is_empty() => Self::expand_editor_path(r),
+            _ => self.sessions[self.active_idx]
+                .editor
+                .file_path
+                .clone()
+                .ok_or_else(|| "No file — use :w <path> or Ctrl+X Ctrl+W to pick one".to_string())?,
+        };
+        if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Cannot save '{}': {}", target.display(), e))?;
+        }
+        let text = self.sessions[self.active_idx].editor.text();
+        // Atomic write: temp file in the same directory + rename, so a crash
+        // never leaves a half-written SQL file behind. Write through symlinks
+        // (canonicalize) so dotfile-managed paths keep their link, and carry
+        // the original mode over (a 0600 SQL file must not become 0644).
+        // Falls back to a direct write when the temp path can't be created.
+        let real_target = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+        let tmp = real_target.with_extension("frog-tmp");
+        let write_result = std::fs::write(&tmp, text.as_bytes()).and_then(|_| {
+            #[cfg(unix)]
+            if let Ok(meta) = std::fs::metadata(&real_target) {
+                let _ = std::fs::set_permissions(&tmp, meta.permissions());
+            }
+            std::fs::rename(&tmp, &real_target)
+        });
+        if let Err(e) = write_result {
+            let _ = std::fs::remove_file(&tmp);
+            std::fs::write(&real_target, text.as_bytes()).map_err(|e2| {
+                format!(
+                    "Cannot save '{}': {} (atomic attempt: {})",
+                    target.display(),
+                    e2,
+                    e
+                )
+            })?;
+        }
+        let bytes = text.len();
+        let line_count = text.lines().count().max(1);
+        let sess = &mut self.sessions[self.active_idx];
+        sess.editor.mark_saved(Some(target.clone()));
+        Ok(format!(
+            "Saved '{}' ({} lines, {} bytes)",
+            target.display(),
+            line_count,
+            bytes
+        ))
+    }
+
+    /// Fresh scratch buffer for the active tab: clears the editor, drops any
+    /// file association and marks it clean. Callers should guard `dirty`
+    /// first (two-step `Ctrl+W` / quit prompt covers this).
+    pub fn editor_new_file(&mut self) {
+        let sess = &mut self.sessions[self.active_idx];
+        sess.editor.new_file();
+        sess.editor_selection = None;
+        sess.completion = None;
     }
 
     pub fn switch_next(&mut self) {
@@ -5873,7 +6152,7 @@ mod tests {
             cursor_col: 2,
         });
         assert_eq!(
-            sess.selected_table_text().as_deref(),
+            sess.selected_table_text(false).as_deref(),
             Some("B\tC\nb1\tc1\nb2\tc2")
         );
         // Reversed endpoints give the same text.
@@ -5884,7 +6163,7 @@ mod tests {
             cursor_col: 1,
         });
         assert_eq!(
-            sess.selected_table_text().as_deref(),
+            sess.selected_table_text(false).as_deref(),
             Some("B\tC\nb1\tc1\nb2\tc2")
         );
         // Out-of-range endpoints clamp to the data, single cell = empty.
@@ -5895,7 +6174,7 @@ mod tests {
             cursor_col: 99,
         });
         assert_eq!(
-            sess.selected_table_text().as_deref(),
+            sess.selected_table_text(false).as_deref(),
             Some("A\tB\tC\na1\tb1\tc1\na2\tb2\tc2\na3\tb3\tc3")
         );
         sess.table_selection = Some(TableSelection {
@@ -5904,7 +6183,7 @@ mod tests {
             cursor_row: Some(1),
             cursor_col: 1,
         });
-        assert_eq!(sess.selected_table_text(), None);
+        assert_eq!(sess.selected_table_text(false), None);
         // Header-row drag copies just the column names.
         sess.table_selection = Some(TableSelection {
             anchor_row: None,
@@ -5912,7 +6191,7 @@ mod tests {
             cursor_row: None,
             cursor_col: 1,
         });
-        assert_eq!(sess.selected_table_text().as_deref(), Some("A\tB"));
+        assert_eq!(sess.selected_table_text(false).as_deref(), Some("A\tB"));
         // Header-through-data drag copies names plus those rows.
         sess.table_selection = Some(TableSelection {
             anchor_row: None,
@@ -5921,11 +6200,11 @@ mod tests {
             cursor_col: 2,
         });
         assert_eq!(
-            sess.selected_table_text().as_deref(),
+            sess.selected_table_text(false).as_deref(),
             Some("B\tC\nb1\tc1")
         );
         sess.table_selection = None;
-        assert_eq!(sess.selected_table_text(), None);
+        assert_eq!(sess.selected_table_text(false), None);
     }
 
     #[test]
@@ -6215,5 +6494,226 @@ mod tests {
         sess.history_cursor = 5;
         sess.ensure_history_cursor_visible(10);
         assert_eq!(sess.history_scroll, 5);
+    }
+
+    #[test]
+    fn editor_dirty_tracks_edits_and_clears_on_file_ops() {
+        let mut ed = SqlEditor::new();
+        assert!(!ed.dirty);
+        assert!(ed.file_path.is_none());
+        ed.insert_char('x');
+        assert!(ed.dirty);
+        ed.mark_saved(None);
+        assert!(!ed.dirty);
+        ed.newline();
+        assert!(ed.dirty);
+        ed.load_file_text(PathBuf::from("/tmp/q.sql"), "select 1;\n");
+        assert!(!ed.dirty);
+        assert_eq!(ed.text(), "select 1;\n");
+        assert_eq!(ed.file_name().as_deref(), Some("q.sql"));
+        ed.backspace();
+        assert!(ed.dirty);
+        ed.mark_saved(None);
+        assert!(!ed.dirty);
+        // Undo of a clean buffer still marks work-in-progress.
+        ed.undo();
+        assert!(ed.dirty);
+    }
+
+    #[test]
+    fn editor_open_save_roundtrip_and_guards() {
+        let dir = std::env::temp_dir()
+            .join(format!("frog_test_editor_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("q.sql");
+        std::fs::write(&file, "select 1;\nselect 2;\n").unwrap();
+
+        let mut sm = SessionManager::new();
+        let msg = sm
+            .editor_open_file(&file.to_string_lossy())
+            .expect("open");
+        assert!(msg.contains("2 lines"));
+        assert!(!sm.sessions[0].editor.dirty);
+        assert_eq!(
+            sm.sessions[0].editor.file_path.as_ref().unwrap(),
+            &file
+        );
+        sm.sessions[0].editor.insert_char('x');
+        assert!(sm.sessions[0].editor.dirty);
+        assert!(sm.any_dirty());
+
+        // Save reuses the path and clears dirty.
+        let msg = sm.editor_save_file(None).expect("save");
+        assert!(msg.contains("Saved"));
+        assert!(!sm.sessions[0].editor.dirty);
+        let back = std::fs::read_to_string(&file).unwrap();
+        assert!(back.contains('x'));
+
+        // Save-as adopts the new path.
+        let other = dir.join("sub").join("r.sql");
+        let msg = sm
+            .editor_save_file(Some(&other.to_string_lossy()))
+            .expect("save-as");
+        assert!(msg.contains("r.sql"));
+        assert_eq!(
+            sm.sessions[0].editor.file_path.as_ref().unwrap(),
+            &other
+        );
+        assert!(other.exists());
+
+        // Binary files are rejected, missing files error, `~`/relative
+        // expansion resolves against CWD.
+        let bin = dir.join("b.sql");
+        std::fs::write(&bin, b"select\x001;").unwrap();
+        assert!(sm.editor_open_file(&bin.to_string_lossy()).is_err());
+        assert!(sm.editor_open_file(&dir.join("nope.sql").to_string_lossy()).is_err());
+        let rel = SessionManager::expand_editor_path("rel.sql");
+        assert!(rel.ends_with("rel.sql"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editor_save_writes_through_symlinks_and_keeps_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("frog_test_symlink_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.sql");
+        std::fs::write(&real, "select 1;\n").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.join("link.sql");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let mut sm = SessionManager::new();
+        sm.editor_open_file(&link.to_string_lossy()).unwrap();
+        sm.sessions[0].editor.insert_char('x');
+        sm.editor_save_file(None).unwrap();
+
+        // The symlink survives (the atomic rename must not replace it) and
+        // the edit landed in the real target.
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(std::fs::read_to_string(&real).unwrap().contains('x'));
+        // 0600 survives the temp+rename swap (a sensitive SQL file must not
+        // silently become 0644).
+        assert_eq!(
+            std::fs::metadata(&real).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn editor_new_file_resets_buffer() {
+        let mut sm = SessionManager::new();
+        sm.sessions[0].editor.insert_char('a');
+        sm.sessions[0].editor.file_path = Some(PathBuf::from("/tmp/x.sql"));
+        assert!(sm.sessions[0].editor.dirty);
+        sm.editor_new_file();
+        assert_eq!(sm.sessions[0].editor.text(), "");
+        assert!(!sm.sessions[0].editor.dirty);
+        assert!(sm.sessions[0].editor.file_path.is_none());
+    }
+
+    fn sample_table() -> QueryRow {
+        QueryRow {
+            columns: vec!["A".into(), "B".into(), "C".into()],
+            rows: vec![
+                vec!["a1".into(), "b1".into(), "c1".into()],
+                vec!["a2".into(), "b2".into(), "c2".into()],
+            ],
+            truncated: true,
+            elapsed_ms: 7,
+            is_error: false,
+            error_msg: None,
+            rows_affected: None,
+            page_offset: 0,
+            page_size: 100,
+            byte_count: 12,
+            total_fetched: 2,
+        }
+    }
+
+    #[test]
+    fn transpose_query_row_swaps_rows_and_columns() {
+        let t = transpose_query_row(&sample_table());
+        assert_eq!(t.columns, vec!["Column", "Row 1", "Row 2"]);
+        assert_eq!(
+            t.rows,
+            vec![
+                vec!["A".to_string(), "a1".to_string(), "a2".to_string()],
+                vec!["B".to_string(), "b1".to_string(), "b2".to_string()],
+                vec!["C".to_string(), "c1".to_string(), "c2".to_string()],
+            ]
+        );
+        // Flags survive the view transform.
+        assert!(t.truncated);
+        assert_eq!(t.elapsed_ms, 7);
+        assert!(!t.is_error);
+        // Paging fields still describe the source rows (Ctrl+F pages those).
+        assert_eq!(t.page_size, 100);
+    }
+
+    #[test]
+    fn transpose_handles_ragged_and_empty_tables() {
+        // Ragged rows pad with empty strings, never panic.
+        let mut ragged = sample_table();
+        ragged.rows[1].pop();
+        let t = transpose_query_row(&ragged);
+        assert_eq!(t.rows[2], vec!["C", "c1", ""]);
+        // Zero data rows still lists the column names.
+        let mut empty = sample_table();
+        empty.rows.clear();
+        let t = transpose_query_row(&empty);
+        assert_eq!(t.columns, vec!["Column"]);
+        assert_eq!(t.rows.len(), 3);
+        assert_eq!(t.rows[0], vec!["A"]);
+    }
+
+    #[test]
+    fn displayed_results_borrows_normal_and_owns_transposed() {
+        let mut sm = SessionManager::new();
+        sm.sessions[0].results.push(sample_table());
+        // Normal view borrows (no copy).
+        let normal = sm.sessions[0].displayed_results(false).unwrap();
+        assert_eq!(normal.columns, sample_table().columns);
+        // Transposed view is owned with swapped dims.
+        let transposed = sm.sessions[0].displayed_results(true).unwrap();
+        assert_eq!(transposed.columns.len(), 3); // Column + 2 rows
+        assert_eq!(transposed.rows.len(), 3); // 3 original columns
+        assert_eq!(transposed.rows[0][0], "A");
+        // Errors and empty results never transpose.
+        sm.sessions[0].results.push(QueryRow::error("boom".to_string(), 1, 0, 100));
+        let err = sm.sessions[0].displayed_results(true).unwrap();
+        assert!(err.is_error);
+    }
+
+    #[test]
+    fn selected_cells_follow_the_transposed_view() {
+        let mut sm = SessionManager::new();
+        sm.sessions[0].results.push(sample_table());
+        // Header "Row 1" + first two data rows of the transposed view:
+        // columns Column..Row 1, rows 0..1 (A-row, B-row).
+        sm.sessions[0].table_selection = Some(TableSelection {
+            anchor_row: None,
+            anchor_col: 0,
+            cursor_row: Some(1),
+            cursor_col: 1,
+        });
+        let (header, rows) = sm.sessions[0].selected_table_cells(true).unwrap();
+        assert_eq!(header, vec!["Column", "Row 1"]);
+        assert_eq!(
+            rows,
+            vec![
+                vec!["A", "a1"],
+                vec!["B", "b1"],
+            ]
+        );
+        // Same rect on the raw view gives different cells.
+        let (raw_header, _) = sm.sessions[0].selected_table_cells(false).unwrap();
+        assert_eq!(raw_header, vec!["A", "B"]);
     }
 }

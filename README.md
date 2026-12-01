@@ -193,15 +193,18 @@ Inside the dialog: the first row selects the backend (`Type: oracle/postgres` �
 |---|---|
 | `Ctrl+Enter` / `Alt+Enter` / `Ctrl+J` / `F8` / `F9` | Execute statement at cursor |
 | `F5` / `Ctrl+R` | Run all statements as script |
-| `Ctrl+:` | Open command bar (`@file.sql` runs a script, `clear`/`cls` clears results) |
+| `Ctrl+:` | Open command bar (`e <path>` opens a file, `w [<path>]` saves, `transpose [on\|off]` transposes results, `@file.sql` runs a script, `clear`/`cls` clears results) |
 | `Tab` | Cycle focus: Editor / Results / Sidebar |
-| `Ctrl+Z` / `F11` | Maximize/restore focused panel |
+| `F11` | Maximize/restore focused panel |
+| `Ctrl+Z` | Suspend to shell (`fg` resumes — normal Linux job control) |
+| `Ctrl+X Ctrl+F` / `Ctrl+X Ctrl+S` / `Ctrl+X Ctrl+W` / `Ctrl+X Ctrl+N` | Open file / save / save-as / new scratch buffer (command-bar equivalents: `e`, `w`, `w <path>`, `new`; dirty buffers need a repeat press to discard) |
 | `Ctrl+B` | Toggle sidebar |
 | `Ctrl+C` / `Esc` | Cancel running query, else standard copy (selection, else focused pane) |
 | `Ctrl+Y` | Copy focused pane (table/selection in Results, selection/statement in Editor) |
 | `Alt+Y` | Copy SQL statement at cursor explicitly (never includes line numbers) |
 | `Ctrl+V` / `Shift+Ins` | Paste (OS clipboard, else frog's copy buffer — works over SSH) |
 | `Ctrl+D` | Cycle result format: Table → Markdown → ASCII |
+| `Alt+T` | Transpose result rows ↔ columns (Excel-style, loaded rows only; copy/search follow the view) |
 | `Ctrl+O` | Connection dialog (backend / host / port / service-or-db / user / password). `Alt+N`/`Alt+P` cycles `config.yml` `connections[]`; `-c/--connection NAME` (`FROG_CONNECTION`) picks one at startup |
 | `Ctrl+Space` | SQL completion popup (`Ctrl+.` also accepted). `↑`/`↓`/`PgUp`/`PgDn` select, `Enter`/`Tab` insert, `Esc` close |
 | `Alt+Z` / `Alt+Shift+Z` | Undo / redo SQL edit |
@@ -211,10 +214,10 @@ Inside the dialog: the first row selects the backend (`Type: oracle/postgres` �
 | `Ctrl+T` / `Ctrl+W` | New / close session tab (`Ctrl+W` asks again when the editor has SQL) |
 | `Alt+Left/Right` | Switch session tabs (`Ctrl+Left/Right` jumps by word in the editor; `Alt+B`/`Alt+F` also jump words) |
 | `Alt+1..9` | Switch to session tab n (or click the tab bar) |
-| `F1` / `F2` / `F3` | Help / Session browser (pick row, `Enter`/`e` = explain plan, `r` = reload SQL, `R`/`F5` = refresh list, `a` = ACTIVE-only filter, `s`/`S` = cycle sort column / direction, `Tab` = focus List/SQL/Plan, `Ctrl+Z`/`F11` = zoom pane, `Alt+↑`/`↓` = grow/shrink focused pane, `↑`/`↓`/`PgUp`/`PgDn`/`Home`/`End` scroll the focused SQL/plan) / History |
+| `F1` / `F2` / `F3` | Help / Session browser (pick row, `Enter`/`e` = explain plan, `r` = reload SQL, `R`/`F5` = refresh list, `a` = ACTIVE-only filter, `s`/`S` = cycle sort column / direction, `Tab` = focus List/SQL/Plan, `F11` = zoom pane, `Alt+↑`/`↓` = grow/shrink focused pane, `↑`/`↓`/`PgUp`/`PgDn`/`Home`/`End` scroll the focused SQL/plan) / History |
 | `F4` | Toad-style Object Describe / DDL under cursor (table, index, view, mview, sequence, package, routine, trigger, synonym; also works in `F12`). `Ctrl+C`/`Ctrl+Y`/`c` copies DDL, `Enter`/`i` loads into SQL editor, `n` opens in a new tab, `r` reloads, `F4`/`Esc` closes |
-| `F6` | Performance & DBA dashboard — live `btop`-style telemetry cards (active/total sessions + sparkline, blocking locks, CPU/wait stacked bar, SGA+PGA / cache hit) + 10 curated DBA queries with inline `████░░` bars. `1`–`0`/`↑`/`↓` pick query, `Enter`/`r` run, `R`/`F5` refresh all, `a` toggle 5s live auto-refresh, `v` show/hide SQL, `s`/`i` load SQL into editor, `n` open SQL in new tab, `Tab` cycle pane, `Ctrl+Z`/`F11` zoom |
-| `F12` | DB explorer — schema → type folders (tables, views, matviews, indexes, …), paged preview in result style (`Ctrl+D` switches format; scroll to the end or `Ctrl+F` for the next 20 rows), DDL/source (`F4` opens full DDL script). `Tab` switches focus Objects/Detail, `Ctrl+Z`/`F11` zooms the focused pane, `Alt+↑`/`↓` resizes the split, `↑`/`↓`/`PgUp`/`PgDn` and `←`/`→` scroll the detail pane, wheel scrolls (Shift+wheel or horizontal wheel scrolls columns) |
+| `F6` | Performance & DBA dashboard — live `btop`-style telemetry cards (active/total sessions + sparkline, blocking locks, CPU/wait stacked bar, SGA+PGA / cache hit) + 10 curated DBA queries with inline `████░░` bars. `1`–`0`/`↑`/`↓` pick query, `Enter`/`r` run, `R`/`F5` refresh all, `a` toggle 5s live auto-refresh, `v` show/hide SQL, `s`/`i` load SQL into editor, `n` open SQL in new tab, `Tab` cycle pane, `F11` zoom |
+| `F12` | DB explorer — schema → type folders (tables, views, matviews, indexes, …), paged preview in result style (`Ctrl+D` switches format; scroll to the end or `Ctrl+F` for the next 20 rows), DDL/source (`F4` opens full DDL script). `Tab` switches focus Objects/Detail, `F11` zooms the focused pane, `Alt+↑`/`↓` resizes the split, `↑`/`↓`/`PgUp`/`PgDn` and `←`/`→` scroll the detail pane, wheel scrolls (Shift+wheel or horizontal wheel scrolls columns) |
 | `Ctrl+Q` | Quit |
 | `Ctrl+M` / `Alt+M` | Toggle mouse capture (tmux-style copy/paste mode) |
 | Mouse | Click tab bar to switch tabs, drag splitter to resize (sidebar border, editor/results), click to focus panel, scroll editor/results, `Shift+wheel` scrolls sideways |
@@ -275,7 +278,7 @@ still win per setting over the saved entry.
 ## Backend notes
 
 - **Pagination**: Oracle pages with `ROWNUM`/`OFFSET … FETCH`, Postgres with `LIMIT`/`OFFSET`. The result viewer and F12 previews append the next page automatically when you scroll near the end; `Ctrl+F` fetches one explicitly (20 rows per preview page, `page_size` for query results).
-- **Session browser (F2)**: Oracle reads `v$session` (SQL text via `v$sql`), Postgres reads `pg_stat_activity`. `↑`/`↓` picks a row, its SQL loads automatically in the background (arrow keys never block, even over slow links), `Enter` runs `EXPLAIN` (`EXPLAIN PLAN` + `DBMS_XPLAN` on Oracle, plain `EXPLAIN` — never `ANALYZE` — on Postgres), `r` reloads the SQL, `R`/`F5` refreshes the list, `a` toggles the ACTIVE-only filter, `s` cycles the sort column, `S` toggles sort direction. `Tab` focuses List/SQL/Plan; `Ctrl+Z`/`F11` zooms the focused pane, `Alt+↑`/`↓` grows/shrinks it, and `↑`/`↓`/`PgUp`/`PgDn`/`Home`/`End` scroll the focused SQL or plan pane (`←`/`→` scroll the plan sideways; the wheel scrolls the pane under the mouse). Auto-refresh interval (default 60s) via `--session-refresh-secs` / `FROG_SESSION_REFRESH_SECS` (`FROG_SESSION_REFRESH` alias) / `.env` (same) / `config.yml` `defaults.session_refresh_secs` (`session_refresh` alias); `0` disables auto-refresh.
+- **Session browser (F2)**: Oracle reads `v$session` (SQL text via `v$sql`), Postgres reads `pg_stat_activity`. `↑`/`↓` picks a row, its SQL loads automatically in the background (arrow keys never block, even over slow links), `Enter` runs `EXPLAIN` (`EXPLAIN PLAN` + `DBMS_XPLAN` on Oracle, plain `EXPLAIN` — never `ANALYZE` — on Postgres), `r` reloads the SQL, `R`/`F5` refreshes the list, `a` toggles the ACTIVE-only filter, `s` cycles the sort column, `S` toggles sort direction. `Tab` focuses List/SQL/Plan; `F11` zooms the focused pane, `Alt+↑`/`↓` grows/shrinks it, and `↑`/`↓`/`PgUp`/`PgDn`/`Home`/`End` scroll the focused SQL or plan pane (`←`/`→` scroll the plan sideways; the wheel scrolls the pane under the mouse). Auto-refresh interval (default 60s) via `--session-refresh-secs` / `FROG_SESSION_REFRESH_SECS` (`FROG_SESSION_REFRESH` alias) / `.env` (same) / `config.yml` `defaults.session_refresh_secs` (`session_refresh` alias); `0` disables auto-refresh.
 - **F2 privileges (Oracle)**: the browser needs dictionary access. If F2 shows an error about it, ask your DBA for e.g.:
   ```sql
   GRANT SELECT_CATALOG_ROLE TO scott;

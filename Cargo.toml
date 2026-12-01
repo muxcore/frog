@@ -1,6 +1,6 @@
 [package]
 name = "frog"
-version = "0.12.2"
+version = "0.13.0"
 edition = "2021"
 description = "Terminal Oracle client - inspired by Toad, tmux, btop"
 
@@ -27,6 +27,7 @@ anyhow = "1.0"
 arboard = "3"
 base64 = "0.22"
 rpassword = "7"
+libc = "0.2"
 
 [profile.release]
 opt-level = 2

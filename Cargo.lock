@@ -598,7 +598,7 @@ checksum = "00b0228411908ca8685dba7fc2cdd70ec9990a6e753e89b6ac91a84c40fbaf4b"
 
 [[package]]
 name = "frog"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -607,6 +607,7 @@ dependencies = [
  "clap",
  "crossterm",
  "dirs",
+ "libc",
  "native-tls",
  "oracle",
  "postgres",

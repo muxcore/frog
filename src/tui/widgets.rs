@@ -30,9 +30,12 @@ pub fn render_tabs(sessions: &[Session], active_idx: usize, f: &mut Frame, area:
             } else {
                 ("○", Color::Red)
             };
+            // Unsaved file work gets a `*` so a dirty tab is visible even
+            // when the editor itself is scrolled away.
+            let dirty_mark = if s.editor.dirty { " *" } else { "" };
             Line::from(vec![
                 Span::styled(format!(" {} ", icon), Style::default().fg(color)),
-                Span::styled(format!("{}: {}", s.id, s.name), style),
+                Span::styled(format!("{}: {}{}", s.id, s.name, dirty_mark), style),
                 Span::raw("  "),
             ])
         })
@@ -516,6 +519,25 @@ pub fn render_status_bar(
         focus_str
     );
 
+    // File state: basename + dirty star, or nothing for clean scratch.
+    // Full path lives in the editor title; the bar keeps the short form.
+    let file_part = match session.editor.file_name() {
+        Some(name) if session.editor.dirty => Span::styled(
+            format!(" | {} *", name),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Some(name) => Span::styled(format!(" | {}", name), Style::default().fg(Color::DarkGray)),
+        None if session.editor.dirty => Span::styled(
+            " | untitled *".to_string(),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        None => Span::raw(""),
+    };
+
     let mouse_part = if mouse_capture {
         Span::raw("")
     } else {
@@ -526,15 +548,15 @@ pub fn render_status_bar(
     };
 
     let hint = if session.mode == SessionMode::SessionView {
-        " | Tab: Focus | ↑↓/PgUp/PgDn: Scroll focused | Home/End: Top/Bottom | Alt+Up/Down: Size | Ctrl+Z: Zoom | Enter: Explain | Esc: Back"
+        " | Tab: Focus | ↑↓/PgUp/PgDn: Scroll focused | Home/End: Top/Bottom | Alt+Up/Down: Size | F11: Zoom | Enter: Explain | Esc: Back"
     } else if session.mode == SessionMode::DbExplorer {
-        " | Tab: Pane | F4: DDL | Ctrl+Z: Zoom | Alt+Up/Down: Resize | Arrows/PgUp/PgDn: Scroll | Ctrl+F: More | Esc: Back"
+        " | Tab: Pane | F4: DDL | F11: Zoom | Alt+Up/Down: Resize | Arrows/PgUp/PgDn: Scroll | Ctrl+F: More | Esc: Back"
     } else if session.mode == SessionMode::ObjectDdl {
         " | Ctrl+C/Y: Copy DDL | Enter/i: →Editor | n: →New Tab | r: Reload | Arrows/PgUp/PgDn: Scroll | F4/Esc: Back"
     } else if session.mode == SessionMode::Performance {
-        " | 1-0/↑↓: Query | Enter/R: Run | a: Auto-5s | v: SQL | s: →Editor | Tab: Pane | Ctrl+Z: Zoom | F6/Esc: Back"
+        " | 1-0/↑↓: Query | Enter/R: Run | a: Auto-5s | v: SQL | s: →Editor | Tab: Pane | F11: Zoom | F6/Esc: Back"
     } else {
-        " | Tab: Focus | Ctrl+S: Search | F2: Sessions | F4: DDL | F6: Perf | F12: Explorer | Ctrl+C: Copy | Ctrl+V: Paste"
+        " | Tab: Focus | Ctrl+S: Search | F2: Sessions | F4: DDL | F6: Perf | F12: Explorer | Ctrl+C: Copy | Ctrl+V: Paste | Alt+T: Transpose"
     };
 
     let status_text = Line::from(vec![
@@ -550,6 +572,7 @@ pub fn render_status_bar(
         Span::styled(error_part, Style::default().fg(Color::Red)),
         Span::styled(status_msg_part, Style::default().fg(Color::Cyan)),
         Span::raw(cursor_info),
+        file_part,
         mouse_part,
         Span::raw(hint),
     ]);
@@ -579,12 +602,18 @@ pub fn render_editor(
         Color::DarkGray
     };
 
+    let file_part = match session.editor.file_display() {
+        Some(p) if session.editor.dirty => format!(" — {} *modified*", p),
+        Some(p) => format!(" — {}", p),
+        None if session.editor.dirty => " — untitled *modified*".to_string(),
+        None => " — untitled".to_string(),
+    };
     let title = if session.pending_query {
-        " SQL Editor (⟳ EXECUTING QUERY...) "
+        format!(" SQL Editor{} (⟳ EXECUTING QUERY...) ", file_part)
     } else if show_line_numbers {
-        " SQL Editor (Ctrl+Enter/Alt+Enter/F8/F9: run stmt | F5/Ctrl+R: script | F4: object DDL | F6: perf | Ctrl+Space: complete | drag: select+copy) "
+        format!(" SQL Editor{} (Ctrl+Enter/Alt+Enter/F8/F9: run stmt | F5/Ctrl+R: script | F4: object DDL | F6: perf | Ctrl+Space: complete | drag: select+copy) ", file_part)
     } else {
-        " SQL Editor — Mouse:OFF, gutter hidden for clean copy (Alt+M restores | Ctrl+Y copies SQL) "
+        format!(" SQL Editor{} — Mouse:OFF, gutter hidden for clean copy (Alt+M restores | Ctrl+Y copies SQL) ", file_part)
     };
 
     let block = Block::default()
@@ -2131,9 +2160,9 @@ pub struct SessionViewLayout {
     /// Ctrl+Up/Down always targets SQL directly.
     pub sql_height: u16,
     /// Which pane has focus (Tab cycles, click sets). Drives the
-    /// highlighted border and the Ctrl+Z maximize target.
+    /// highlighted border and the F11 maximize target.
     pub focus: SessionViewPane,
-    /// When set, only this pane fills the view (Ctrl+Z / F11 toggles).
+    /// When set, only this pane fills the view (F11 toggles).
     pub maximized: Option<SessionViewPane>,
 }
 
@@ -2153,7 +2182,7 @@ pub struct ExplorerLayout {
     pub split_pct: u16,
     /// Which pane has focus (Tab toggles).
     pub focus: ExplorerPane,
-    /// When true, only the focused pane fills the view (Ctrl+Z / F11).
+    /// When true, only the focused pane fills the view (F11).
     pub maximized: bool,
 }
 
@@ -2309,9 +2338,9 @@ fn render_f2_list(
         }
     };
     let zoom_hint = if maximized {
-        " [MAX] Ctrl+Z restore"
+        " [MAX] F11 restore"
     } else {
-        " · Tab focus · Alt+↑/↓ grow/shrink focused · Ctrl+Z zoom"
+        " · Tab focus · Alt+↑/↓ grow/shrink focused · F11 zoom"
     };
     let title = format!(
         " {} — ↑/↓ pick · Enter/e explain · r sql · R/F5 refresh · a: {} · s: {} · Esc back · {}{}{} ",
@@ -2508,16 +2537,16 @@ fn render_f2_sql(session: &Session, focused: bool, maximized: bool, f: &mut Fram
     let sql_title = match &session.plan_for {
         Some(who) => {
             if maximized {
-                format!(" Current SQL [MAX] — session {} (↑/↓/PgUp/PgDn: scroll · Home/End · r: reload · Ctrl+Z restore) ", who)
+                format!(" Current SQL [MAX] — session {} (↑/↓/PgUp/PgDn: scroll · Home/End · r: reload · F11 restore) ", who)
             } else {
-                format!(" Current SQL — session {} (↑/↓/PgUp/PgDn scroll · Home/End · Alt+↑/↓ grow/shrink · Tab focus · Ctrl+Z zoom) ", who)
+                format!(" Current SQL — session {} (↑/↓/PgUp/PgDn scroll · Home/End · Alt+↑/↓ grow/shrink · Tab focus · F11 zoom) ", who)
             }
         }
         None => {
             if maximized {
-                " Current SQL [MAX] (↑/↓/PgUp/PgDn scroll · Home/End · Ctrl+Z restore) ".to_string()
+                " Current SQL [MAX] (↑/↓/PgUp/PgDn scroll · Home/End · F11 restore) ".to_string()
             } else {
-                " Current SQL (↑/↓/PgUp/PgDn scroll · Home/End · Alt+↑/↓ grow/shrink · Tab focus · Ctrl+Z zoom) ".to_string()
+                " Current SQL (↑/↓/PgUp/PgDn scroll · Home/End · Alt+↑/↓ grow/shrink · Tab focus · F11 zoom) ".to_string()
             }
         }
     };
@@ -2568,9 +2597,9 @@ fn hslice(s: &str, skip: usize) -> String {
 /// Bottom F2 pane: the stored explain plan (or a hint when none ran yet).
 fn render_plan_pane(session: &Session, focused: bool, maximized: bool, f: &mut Frame, area: Rect) {
     let title = if maximized {
-        " Explain plan [MAX] — ↑/↓/PgUp/PgDn: scroll · Home/End: top/bottom · ←/→: sideways · Ctrl+Z restore "
+        " Explain plan [MAX] — ↑/↓/PgUp/PgDn: scroll · Home/End: top/bottom · ←/→: sideways · F11 restore "
     } else {
-        " Explain plan — Enter: run · ↑/↓/PgUp/PgDn: scroll · Home/End · ←/→ sideways · Alt+↑/↓ grow/shrink · Ctrl+Z zoom · Tab focus "
+        " Explain plan — Enter: run · ↑/↓/PgUp/PgDn: scroll · Home/End · ←/→ sideways · Alt+↑/↓ grow/shrink · F11 zoom · Tab focus "
     };
     let block = || {
         Block::default()
@@ -2672,11 +2701,12 @@ fn help_lines() -> Vec<Line<'static>> {
             Style::default().fg(Color::Cyan),
         )),
         Line::from("  Ctrl+T              Open new session tab"),
-        Line::from("  Ctrl+W              Close current tab (press twice when editor has SQL)"),
+        Line::from("  Ctrl+W              Close current tab (press twice when editor has SQL or unsaved file)"),
         Line::from("  Alt+1..9            Switch to session tab 1-9"),
         Line::from("  Alt+Left / Alt+Right  Previous / next session tab (Ctrl+Left/Right jumps by word in editor)"),
         Line::from("  Tab                 Switch active window (Editor / Results / Sidebar)"),
-        Line::from("  Ctrl+Z / F11        Zoom / Maximize active panel"),
+        Line::from("  Ctrl+Z              Suspend to shell — `fg` resumes (normal Linux job control)"),
+        Line::from("  F11                 Zoom / Maximize active panel"),
         Line::from("  Ctrl+B              Toggle connection/info sidebar"),
         Line::from("  Alt+Up / Alt+Down   Grow / shrink SQL editor height (or drag the editor/results splitter)"),
         Line::from("  Click tab bar       Switch session tab"),
@@ -2696,8 +2726,18 @@ fn help_lines() -> Vec<Line<'static>> {
         )),
         Line::from("  Ctrl+Enter / Alt+Enter / Ctrl+J / F8 / F9  Execute statement under cursor"),
         Line::from("  F5 / Ctrl+R         Execute all statements as script"),
-        Line::from("  Ctrl+:              Command bar (e.g. @file.sql, @@inc, clear)"),
+        Line::from("  Ctrl+:              Command bar (e.g. e file.sql · w [file] · transpose · @file.sql, @@inc, clear)"),
         Line::from("  Ctrl+C / Esc          Cancel running query, else standard copy (selection, else statement/table)"),
+        Line::from(""),
+        Line::from(Span::styled(
+            " ─ Files ─ ",
+            Style::default().fg(Color::Cyan),
+        )),
+        Line::from("  Ctrl+X Ctrl+F       Open file into editor (command bar `e <path>`)"),
+        Line::from("  Ctrl+X Ctrl+S       Save file (`w [<path>]`; prompts for a path when untitled)"),
+        Line::from("  Ctrl+X Ctrl+W       Save as (`w <path>` prefilled with current path)"),
+        Line::from("  Ctrl+X Ctrl+N       New scratch buffer (confirm-discard when dirty)"),
+        Line::from("  Ctrl+Q (2x)         Quit (second press discards unsaved files)"),
         Line::from(""),
         Line::from(Span::styled(
             " ─ Results ─ ",
@@ -2710,6 +2750,7 @@ fn help_lines() -> Vec<Line<'static>> {
         Line::from("  Shift+drag          Terminal-native select+copy — works in Git Bash/mintty with no setup"),
         Line::from("                      (frog also copies via OS clipboard/helpers/OSC52; the status line names which worked)"),
         Line::from("  Ctrl+D              Cycle result format: Table → Markdown → ASCII"),
+        Line::from("  Alt+T               Transpose rows ↔ columns (Excel-style, loaded rows only)"),
         Line::from("  Arrow keys / PgUp/PgDn  Scroll results"),
         Line::from(""),
         Line::from(Span::styled(
@@ -2739,15 +2780,16 @@ fn help_lines() -> Vec<Line<'static>> {
         Line::from("  F1                  This help screen"),
         Line::from("  F2                  Session browser — pick a session, Enter/e shows EXPLAIN plan"),
         Line::from("    in sessions: ↑/↓ pick · r reload SQL · R/F5 refresh · a ACTIVE-only filter · s cycle sort col · S direction"),
-        Line::from("    panes: Tab focus (List/SQL/Plan) · Ctrl+Z/F11 zoom · Alt+↑/↓ grow/shrink focused pane · Ctrl+↑/↓ SQL size"),
+        Line::from("    panes: Tab focus (List/SQL/Plan) · F11 zoom · Alt+↑/↓ grow/shrink focused pane · Ctrl+↑/↓ SQL size"),
         Line::from("    scroll: focus SQL/Plan then ↑↓/PgUp/PgDn · Home/End top/bottom · ←→ plan sideways · wheel scrolls pane under mouse"),
         Line::from("  F4                  Object DDL viewer — Ctrl+C/Y copy DDL · Enter/i load into editor · n new tab · r reload"),
         Line::from("  F6                  Performance & DBA dashboard — gauges/sparklines + curated DBA queries (locks, CPU, memory, waits)"),
         Line::from("    in perf: 1-0/↑↓ pick query · Enter/R refresh · a 5s live auto-refresh · v toggle SQL · s load SQL→editor · n→new tab"),
         Line::from("  F12                 DB explorer — schema/type folders, result-style preview, DDL (F4 opens full DDL)"),
-        Line::from("    panes: Tab focus (Objects/Detail) · Ctrl+Z/F11 zoom · Alt+↑/↓ resize · ↑↓/PgUp/PgDn + ←→ scroll detail · Ctrl+F more rows · wheel scrolls"),
+        Line::from("    panes: Tab focus (Objects/Detail) · F11 zoom · Alt+↑/↓ resize · ↑↓/PgUp/PgDn + ←→ scroll detail · Ctrl+F more rows · wheel scrolls"),
         Line::from("  Esc / q             Return to query editor"),
-        Line::from("  Ctrl+Q              Quit application"),
+        Line::from("  Ctrl+Z              Suspend to shell (`fg` resumes)"),
+        Line::from("  Ctrl+Q              Quit application (press twice when files are dirty)"),
         Line::from("  Ctrl+S              Incremental search (Emacs I-search) — type to find, Ctrl-S next, Ctrl-R prev, Enter/Esc done, Ctrl-G cancel"),
     ]
 }
@@ -3167,18 +3209,18 @@ fn render_explorer_tree(
     let title = if detail_hidden || maximized {
         if maximized {
             format!(
-                " Objects [MAX] — Ctrl+Z restore · Tab focus · ↑↓ move · →/Enter expand · / filter{}{} ",
+                " Objects [MAX] — F11 restore · Tab focus · ↑↓ move · →/Enter expand · / filter{}{} ",
                 filter_note, loading_note
             )
         } else {
             format!(
-                " DB Explorer — ↑↓ move · →/Enter expand · F4 DDL · s SELECT→editor · d reload · / filter · r refresh · Tab pane · Ctrl+Z zoom · Esc back{}{} ",
+                " DB Explorer — ↑↓ move · →/Enter expand · F4 DDL · s SELECT→editor · d reload · / filter · r refresh · Tab pane · F11 zoom · Esc back{}{} ",
                 filter_note, loading_note
             )
         }
     } else {
         format!(
-            " {}Objects ({} shown{}) · Tab pane · Ctrl+Z zoom{}{} ",
+            " {}Objects ({} shown{}) · Tab pane · F11 zoom{}{} ",
             if focused { "▸ " } else { "" },
             rows.len(),
             if sess.explorer_filter.is_empty() {
@@ -3717,6 +3759,18 @@ mod tests {
     use super::*;
     use crate::db::completion::{CompletionItem, CompletionPopup, ItemKind};
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn help_lists_transpose_suspend_and_file_keys() {
+        // Regression: every global keybinding must be discoverable in F1.
+        let text = help_search_lines().join("\n");
+        assert!(text.contains("Alt+T"), "help missing Alt+T transpose");
+        assert!(text.contains("Transpose"), "help missing transpose");
+        assert!(text.contains("Ctrl+Z"), "help missing Ctrl+Z suspend");
+        assert!(text.contains("Suspend to shell"), "help missing suspend line");
+        assert!(text.contains("Ctrl+X Ctrl+F"), "help missing file open");
+        assert!(text.contains("Ctrl+X Ctrl+S"), "help missing file save");
+    }
 
     #[test]
     fn completion_popup_renders_inside_editor() {
