@@ -1671,15 +1671,25 @@ impl Session {
     /// Displayed view of the last result set: borrowed as-is normally,
     /// or an owned Excel-style transposition when `transpose` is on (first
     /// column holds the original column names, following columns hold
-    /// Row 1..N). Render, copy, search and mouse hit-testing all go through
-    /// this so the transposed screen, clipboard and highlights agree.
-    /// Error/empty results are always borrowed (nothing to transpose).
-    pub fn displayed_results(&self, transpose: bool) -> Option<std::borrow::Cow<'_, QueryRow>> {
+    /// Row 1..N). `differences_only` additionally hides transposed rows
+    /// (original columns) whose values are identical across every loaded
+    /// row, so only the fields that distinguish the rows remain. Render,
+    /// copy, search and mouse hit-testing all go through this so the
+    /// transposed screen, clipboard and highlights agree. Error/empty
+    /// results are always borrowed (nothing to transpose).
+    pub fn displayed_results(
+        &self,
+        transpose: bool,
+        differences_only: bool,
+    ) -> Option<std::borrow::Cow<'_, QueryRow>> {
         let qr = self.results.last()?;
         if !transpose || qr.is_error || qr.columns.is_empty() {
             return Some(std::borrow::Cow::Borrowed(qr));
         }
-        Some(std::borrow::Cow::Owned(transpose_query_row(qr)))
+        Some(std::borrow::Cow::Owned(transpose_query_row_filtered(
+            qr,
+            differences_only,
+        )))
     }
 
     /// Header + data rows of the current table selection (owned, clamped
@@ -1688,12 +1698,16 @@ impl Session {
     /// When `transpose` is on the selection coordinates are resolved
     /// against the transposed (Excel-style) view, so copy matches the
     /// screen.
-    pub fn selected_table_cells(&self, transpose: bool) -> Option<(Vec<String>, Vec<Vec<String>>)> {
+    pub fn selected_table_cells(
+        &self,
+        transpose: bool,
+        differences_only: bool,
+    ) -> Option<(Vec<String>, Vec<Vec<String>>)> {
         let sel = self.table_selection?;
         let owned;
         let qr = match (transpose, self.results.last()) {
             (true, Some(qr)) if !qr.is_error && !qr.columns.is_empty() => {
-                owned = transpose_query_row(qr);
+                owned = transpose_query_row_filtered(qr, differences_only);
                 &owned
             }
             (_, qr) => qr?,
@@ -1725,8 +1739,12 @@ impl Session {
     /// Raw cell values — just columns and content, no box
     /// borders — like the Table branch of Ctrl+Y. Follows the transposed
     /// view when `transpose` is on.
-    pub fn selected_table_text(&self, transpose: bool) -> Option<String> {
-        let (header, rows) = self.selected_table_cells(transpose)?;
+    pub fn selected_table_text(
+        &self,
+        transpose: bool,
+        differences_only: bool,
+    ) -> Option<String> {
+        let (header, rows) = self.selected_table_cells(transpose, differences_only)?;
         let mut out = header.join("\t");
         for row in &rows {
             out.push('\n');
@@ -1873,15 +1891,28 @@ impl Session {
 /// Pure and unit-tested — the viewer, clipboard, search and mouse mapping
 /// share it via `Session::displayed_results`.
 pub fn transpose_query_row(qr: &QueryRow) -> QueryRow {
+    transpose_query_row_filtered(qr, false)
+}
+
+/// Transpose with the optional "differences only" filter. When
+/// `differences_only` is set, transposed rows (i.e. original result
+/// columns) whose value is the same in every loaded source row are
+/// dropped, keeping the header row (`Column | Row 1 | …`) intact. With
+/// fewer than two source rows nothing can differ, so every column is kept.
+pub fn transpose_query_row_filtered(qr: &QueryRow, differences_only: bool) -> QueryRow {
     let n_rows = qr.rows.len();
     let mut columns = Vec::with_capacity(n_rows + 1);
     columns.push("Column".to_string());
     for i in 0..n_rows {
         columns.push(format!("Row {}", i + 1));
     }
+    let filter = differences_only && n_rows > 1;
     let mut rows = Vec::with_capacity(qr.columns.len());
     let mut byte_count = 0usize;
     for (ci, name) in qr.columns.iter().enumerate() {
+        if filter && !column_differs_across_rows(qr, ci) {
+            continue;
+        }
         byte_count += name.len();
         let mut out = Vec::with_capacity(n_rows + 1);
         out.push(name.clone());
@@ -1908,6 +1939,22 @@ pub fn transpose_query_row(qr: &QueryRow) -> QueryRow {
         byte_count,
         total_fetched: n_trows,
     }
+}
+
+/// True when column `ci` has at least two distinct values across the
+/// loaded source rows. Ragged/missing cells count as empty strings, the
+/// same way `transpose_query_row_filtered` displays them.
+fn column_differs_across_rows(qr: &QueryRow, ci: usize) -> bool {
+    let mut first: Option<&str> = None;
+    for row in &qr.rows {
+        let value = row.get(ci).map(String::as_str).unwrap_or("");
+        match first {
+            None => first = Some(value),
+            Some(v) if v != value => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Background F2 session-list refresh result.
@@ -6152,7 +6199,7 @@ mod tests {
             cursor_col: 2,
         });
         assert_eq!(
-            sess.selected_table_text(false).as_deref(),
+            sess.selected_table_text(false, false).as_deref(),
             Some("B\tC\nb1\tc1\nb2\tc2")
         );
         // Reversed endpoints give the same text.
@@ -6163,7 +6210,7 @@ mod tests {
             cursor_col: 1,
         });
         assert_eq!(
-            sess.selected_table_text(false).as_deref(),
+            sess.selected_table_text(false, false).as_deref(),
             Some("B\tC\nb1\tc1\nb2\tc2")
         );
         // Out-of-range endpoints clamp to the data, single cell = empty.
@@ -6174,7 +6221,7 @@ mod tests {
             cursor_col: 99,
         });
         assert_eq!(
-            sess.selected_table_text(false).as_deref(),
+            sess.selected_table_text(false, false).as_deref(),
             Some("A\tB\tC\na1\tb1\tc1\na2\tb2\tc2\na3\tb3\tc3")
         );
         sess.table_selection = Some(TableSelection {
@@ -6183,7 +6230,7 @@ mod tests {
             cursor_row: Some(1),
             cursor_col: 1,
         });
-        assert_eq!(sess.selected_table_text(false), None);
+        assert_eq!(sess.selected_table_text(false, false), None);
         // Header-row drag copies just the column names.
         sess.table_selection = Some(TableSelection {
             anchor_row: None,
@@ -6191,7 +6238,7 @@ mod tests {
             cursor_row: None,
             cursor_col: 1,
         });
-        assert_eq!(sess.selected_table_text(false).as_deref(), Some("A\tB"));
+        assert_eq!(sess.selected_table_text(false, false).as_deref(), Some("A\tB"));
         // Header-through-data drag copies names plus those rows.
         sess.table_selection = Some(TableSelection {
             anchor_row: None,
@@ -6200,11 +6247,11 @@ mod tests {
             cursor_col: 2,
         });
         assert_eq!(
-            sess.selected_table_text(false).as_deref(),
+            sess.selected_table_text(false, false).as_deref(),
             Some("B\tC\nb1\tc1")
         );
         sess.table_selection = None;
-        assert_eq!(sess.selected_table_text(false), None);
+        assert_eq!(sess.selected_table_text(false, false), None);
     }
 
     #[test]
@@ -6674,20 +6721,75 @@ mod tests {
     }
 
     #[test]
+    fn transpose_differences_only_keeps_varying_columns() {
+        let mut qr = sample_table();
+        // Column B is identical in every loaded row; A and C still differ.
+        qr.rows[0][1] = "same".into();
+        qr.rows[1][1] = "same".into();
+        let t = transpose_query_row_filtered(&qr, true);
+        // Header row (Column + one column per source row) is untouched.
+        assert_eq!(t.columns, vec!["Column", "Row 1", "Row 2"]);
+        assert_eq!(
+            t.rows,
+            vec![
+                vec!["A".to_string(), "a1".to_string(), "a2".to_string()],
+                vec!["C".to_string(), "c1".to_string(), "c2".to_string()],
+            ]
+        );
+        assert_eq!(t.total_fetched, 2);
+        // The unfiltered transpose still shows every source column.
+        assert_eq!(transpose_query_row(&qr).rows.len(), 3);
+    }
+
+    #[test]
+    fn transpose_differences_only_handles_empty_and_single_row_tables() {
+        // All values identical -> header stays, no data rows remain.
+        let mut all_same = sample_table();
+        for row in &mut all_same.rows {
+            row.fill("same".into());
+        }
+        let t = transpose_query_row_filtered(&all_same, true);
+        assert_eq!(t.columns, vec!["Column", "Row 1", "Row 2"]);
+        assert!(t.rows.is_empty());
+        // One source row has nothing to compare; keep every column.
+        let mut one_row = sample_table();
+        one_row.rows.truncate(1);
+        let t = transpose_query_row_filtered(&one_row, true);
+        assert_eq!(t.rows.len(), 3);
+        // No rows at all also keeps the column-name rows.
+        let mut none = sample_table();
+        none.rows.clear();
+        let t = transpose_query_row_filtered(&none, true);
+        assert_eq!(t.rows.len(), 3);
+    }
+
+    #[test]
+    fn transpose_differences_only_treats_ragged_cells_as_empty() {
+        let mut qr = sample_table();
+        // B is empty in row 1 and missing (=> empty) in row 2, so B is
+        // filtered; C is c1 vs missing and still varies.
+        qr.rows[0][1] = String::new();
+        qr.rows[1].truncate(1);
+        let t = transpose_query_row_filtered(&qr, true);
+        assert!(!t.rows.iter().any(|r| r[0] == "B"));
+        assert!(t.rows.iter().any(|r| r[0] == "C"));
+    }
+
+    #[test]
     fn displayed_results_borrows_normal_and_owns_transposed() {
         let mut sm = SessionManager::new();
         sm.sessions[0].results.push(sample_table());
         // Normal view borrows (no copy).
-        let normal = sm.sessions[0].displayed_results(false).unwrap();
+        let normal = sm.sessions[0].displayed_results(false, false).unwrap();
         assert_eq!(normal.columns, sample_table().columns);
         // Transposed view is owned with swapped dims.
-        let transposed = sm.sessions[0].displayed_results(true).unwrap();
+        let transposed = sm.sessions[0].displayed_results(true, false).unwrap();
         assert_eq!(transposed.columns.len(), 3); // Column + 2 rows
         assert_eq!(transposed.rows.len(), 3); // 3 original columns
         assert_eq!(transposed.rows[0][0], "A");
         // Errors and empty results never transpose.
         sm.sessions[0].results.push(QueryRow::error("boom".to_string(), 1, 0, 100));
-        let err = sm.sessions[0].displayed_results(true).unwrap();
+        let err = sm.sessions[0].displayed_results(true, false).unwrap();
         assert!(err.is_error);
     }
 
@@ -6703,7 +6805,7 @@ mod tests {
             cursor_row: Some(1),
             cursor_col: 1,
         });
-        let (header, rows) = sm.sessions[0].selected_table_cells(true).unwrap();
+        let (header, rows) = sm.sessions[0].selected_table_cells(true, false).unwrap();
         assert_eq!(header, vec!["Column", "Row 1"]);
         assert_eq!(
             rows,
@@ -6713,7 +6815,31 @@ mod tests {
             ]
         );
         // Same rect on the raw view gives different cells.
-        let (raw_header, _) = sm.sessions[0].selected_table_cells(false).unwrap();
+        let (raw_header, _) = sm.sessions[0].selected_table_cells(false, false).unwrap();
         assert_eq!(raw_header, vec!["A", "B"]);
+    }
+
+    #[test]
+    fn selected_cells_and_copy_follow_the_differences_view() {
+        let mut sm = SessionManager::new();
+        let mut qr = sample_table();
+        for row in &mut qr.rows {
+            row[1] = "same".into(); // B no longer differs
+        }
+        sm.sessions[0].results.push(qr);
+        // Select the header + first filtered data row (A).
+        sm.sessions[0].table_selection = Some(TableSelection {
+            anchor_row: None,
+            anchor_col: 0,
+            cursor_row: Some(0),
+            cursor_col: 1,
+        });
+        let (header, rows) = sm.sessions[0].selected_table_cells(true, true).unwrap();
+        assert_eq!(header, vec!["Column", "Row 1"]);
+        assert_eq!(rows, vec![vec!["A", "a1"]]);
+        assert_eq!(
+            sm.sessions[0].selected_table_text(true, true).as_deref(),
+            Some("Column\tRow 1\nA\ta1")
+        );
     }
 }

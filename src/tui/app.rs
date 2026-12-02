@@ -439,6 +439,10 @@ pub struct App {
     /// only). Toggled with Alt+T / `:transpose`; render, copy, search and
     /// mouse mapping all read through `Session::displayed_results`.
     transpose_results: bool,
+    /// Transposed view only: hide original columns whose values are the
+    /// same in every loaded row, so only fields that differ between rows
+    /// remain (`Alt+D` / `:diff`). Ignored when `transpose_results` is off.
+    differences_only: bool,
     tabs_area: Rect,
     editor_area: Rect,
     results_area: Rect,
@@ -665,6 +669,7 @@ impl App {
             active_window: ActiveWindow::Editor,
             result_format: ResultFormat::default(),
             transpose_results: false,
+            differences_only: false,
             tabs_area: Rect::default(),
             editor_area: Rect::default(),
             results_area: Rect::default(),
@@ -1007,11 +1012,15 @@ impl App {
     /// overscroll, a format switch, transposing, or shrinking data.
     fn clamp_result_scroll(&mut self) {
         let transpose = self.transpose_results;
-        let (total_rows, total_cols) =
-            match self.session_manager.active_session().displayed_results(transpose) {
-                Some(d) if !d.is_error => (d.rows.len(), d.columns.len()),
-                _ => return,
-            };
+        let diff = self.differences_only;
+        let (total_rows, total_cols) = match self
+            .session_manager
+            .active_session()
+            .displayed_results(transpose, diff)
+        {
+            Some(d) if !d.is_error => (d.rows.len(), d.columns.len()),
+            _ => return,
+        };
         let s = self.session_manager.active_session_mut();
         let (row, col) =
             clamp_scroll_offsets(s.scroll_offset, s.col_scroll_offset, total_rows, total_cols);
@@ -1066,11 +1075,51 @@ impl App {
 
     /// Flip the Excel-style transpose of the result viewer. Dimensions
     /// swap, so scroll offsets reset and any cell selection clears (it
-    /// belongs to the old orientation). An active Results search is
-    /// recomputed against the new orientation so highlights stay aligned.
+    /// belongs to the old orientation). Leaving the transposed view also
+    /// clears "differences only" — the filter makes no sense there.
     fn toggle_transpose(&mut self) {
         self.transpose_results = !self.transpose_results;
-        let on = self.transpose_results;
+        if !self.transpose_results {
+            self.differences_only = false;
+        }
+        self.after_results_view_change();
+        self.set_results_view_status();
+    }
+
+    /// Data for the differences-only view is already in memory. Enabling it
+    /// from the normal view also turns the transpose on, so one key is
+    /// enough to answer "which columns actually differ between these rows?".
+    fn toggle_differences(&mut self) {
+        if !self.transpose_results {
+            self.transpose_results = true;
+            self.differences_only = true;
+        } else {
+            self.differences_only = !self.differences_only;
+        }
+        self.after_results_view_change();
+        self.set_results_view_status();
+    }
+
+    /// Set the differences-only filter to an explicit state, used by
+    /// `:diff on|off`.
+    fn set_differences_only(&mut self, on: bool) {
+        if on {
+            if !self.transpose_results || !self.differences_only {
+                self.transpose_results = true;
+                self.differences_only = true;
+                self.after_results_view_change();
+                self.set_results_view_status();
+            }
+        } else if self.differences_only {
+            self.differences_only = false;
+            self.after_results_view_change();
+            self.set_results_view_status();
+        }
+    }
+
+    /// Reset view state that belongs to the previous result orientation and
+    /// recompute an active Results search against the new displayed view.
+    fn after_results_view_change(&mut self) {
         {
             let s = self.session_manager.active_session_mut();
             s.scroll_offset = 0;
@@ -1091,18 +1140,50 @@ impl App {
                 st.current = 0;
             }
         }
-        let (rows, cols) = match self.session_manager.active_session().displayed_results(on) {
+    }
+
+    /// Status line for the current result-view mode, including how many
+    /// columns the differences filter kept.
+    fn set_results_view_status(&mut self) {
+        let transpose = self.transpose_results;
+        let diff = self.differences_only;
+        let (source_rows, total_cols) =
+            match self.session_manager.active_session().results.last() {
+                Some(qr) if !qr.is_error => (qr.rows.len(), qr.columns.len()),
+                _ => (0, 0),
+            };
+        let (rows, cols) = match self
+            .session_manager
+            .active_session()
+            .displayed_results(transpose, diff)
+        {
             Some(d) => (d.rows.len(), d.columns.len()),
             None => (0, 0),
         };
-        self.session_manager.active_session_mut().set_status(if on {
+        let msg = if !transpose {
+            "Normal view restored".to_string()
+        } else if diff {
+            if source_rows < 2 {
+                "Differences only: need at least two loaded rows to compare (Alt+D to show all)"
+                    .to_string()
+            } else if rows == 0 {
+                format!(
+                    "Differences only: all {} columns are identical across {} rows (Alt+D to show all)",
+                    total_cols, source_rows
+                )
+            } else {
+                format!(
+                    "Differences only: {} of {} columns differ across {} rows (Alt+D to show all, Alt+T normal)",
+                    rows, total_cols, source_rows
+                )
+            }
+        } else {
             format!(
-                "Transposed view: {} columns × {} rows (Alt+T to restore, copy follows the view)",
+                "Transposed view: {} columns × {} rows (Alt+T to restore, Alt+D differences, copy follows the view)",
                 cols, rows
             )
-        } else {
-            "Normal view restored".to_string()
-        });
+        };
+        self.session_manager.active_session_mut().set_status(msg);
     }
 
     /// Ctrl+Y: copy the last result set (no line numbers involved — the text
@@ -1119,7 +1200,7 @@ impl App {
             // Unwrap is safe: emptiness checked above. Follows the
             // transposed view when Alt+T is on, so paste matches screen.
             let disp = session
-                .displayed_results(self.transpose_results)
+                .displayed_results(self.transpose_results, self.differences_only)
                 .expect("results non-empty");
             let last_res: &QueryRow = &disp;
             let mut text = String::new();
@@ -1489,14 +1570,14 @@ impl App {
         let session = self.session_manager.active_session();
         match target {
             SearchTarget::Editor => find_editor_matches(&session.editor.lines, query),
-            SearchTarget::Results => match session.displayed_results(self.transpose_results) {
-                // Search the displayed (possibly transposed) view so the
-                // highlight lands on the cell actually on screen.
-                Some(d) if !d.is_error => {
-                    find_table_matches(&d.columns, &d.rows, query)
+            SearchTarget::Results => {
+                match session.displayed_results(self.transpose_results, self.differences_only) {
+                    // Search the displayed (possibly transposed) view so the
+                    // highlight lands on the cell actually on screen.
+                    Some(d) if !d.is_error => find_table_matches(&d.columns, &d.rows, query),
+                    _ => Vec::new(),
                 }
-                _ => Vec::new(),
-            },
+            }
             SearchTarget::Sidebar => {
                 let labels = if session.is_connected {
                     if let Some(ref p) = session.connected_params {
@@ -2087,7 +2168,10 @@ impl App {
                         // Snippet follows the displayed (possibly transposed)
                         // view, matching the match coordinates.
                         SearchTarget::Results => {
-                            disp = session.displayed_results(self.transpose_results);
+                            disp = session.displayed_results(
+                                self.transpose_results,
+                                self.differences_only,
+                            );
                             disp.as_deref()
                         }
                         SearchTarget::PerfResults => {
@@ -2569,7 +2653,8 @@ impl App {
             let s = self.session_manager.active_session();
             (
                 s.selected_text().is_some(),
-                s.selected_table_text(self.transpose_results).is_some(),
+                s.selected_table_text(self.transpose_results, self.differences_only)
+                    .is_some(),
             )
         };
         match copy_target_for(self.active_window, editor_sel, table_sel) {
@@ -2597,7 +2682,7 @@ impl App {
         let session = self.session_manager.active_session();
         // Hit-test against the displayed (possibly transposed) view so the
         // drag-selection matches the rendered geometry.
-        let disp = session.displayed_results(self.transpose_results);
+        let disp = session.displayed_results(self.transpose_results, self.differences_only);
         let qr = disp.as_deref()?;
         if qr.is_error || qr.columns.is_empty() {
             return None;
@@ -2637,9 +2722,10 @@ impl App {
     /// when there is no (non-empty) selection.
     fn copy_table_selection(&mut self) -> bool {
         let transpose = self.transpose_results;
+        let diff = self.differences_only;
         let text = {
             let session = self.session_manager.active_session();
-            let Some((header, rows)) = session.selected_table_cells(transpose) else {
+            let Some((header, rows)) = session.selected_table_cells(transpose, diff) else {
                 return false;
             };
             match self.result_format {
@@ -3169,6 +3255,13 @@ impl App {
                 self.toggle_transpose();
                 return;
             }
+            // Alt+D: in the transposed view, keep only original columns
+            // whose values differ across the loaded rows. From the normal
+            // view it enables the transpose too, so one key is enough.
+            (KeyModifiers::ALT, KeyCode::Char('d') | KeyCode::Char('D')) => {
+                self.toggle_differences();
+                return;
+            }
             (KeyModifiers::NONE, KeyCode::Tab) | (KeyModifiers::SHIFT, KeyCode::BackTab) => {
                 self.active_window = match self.active_window {
                     ActiveWindow::Editor => ActiveWindow::Results,
@@ -3405,7 +3498,10 @@ impl App {
                             // First Esc clears an active table drag-selection
                             // (and stays in Results); next Esc goes to Editor.
                             let had_selection = session
-                                .selected_table_text(self.transpose_results)
+                                .selected_table_text(
+                                    self.transpose_results,
+                                    self.differences_only,
+                                )
                                 .is_some();
                             session.table_selection = None;
                             if !had_selection {
@@ -3769,6 +3865,22 @@ impl App {
                     }
                 }
             }
+            "diff" | "differences" | "difference" => {
+                match rest.to_ascii_lowercase().as_str() {
+                    "" => self.toggle_differences(),
+                    "on" => self.set_differences_only(true),
+                    "off" => self.set_differences_only(false),
+                    _ => {
+                        self.command_mode = true;
+                        self.command_input = cmd.to_string();
+                        self.command_error = Some(
+                            "Usage: diff [on|off]  (transposed view: keep only columns that differ between rows)"
+                                .into(),
+                        );
+                        return;
+                    }
+                }
+            }
             "q" | "quit" | "wq" => {
                 if verb == "wq" {
                     let arg = if rest.is_empty() { None } else { Some(rest.as_str()) };
@@ -3807,6 +3919,9 @@ impl App {
                 | "enew"
                 | "transpose"
                 | "t"
+                | "diff"
+                | "differences"
+                | "difference"
                 | "q"
                 | "quit"
                 | "wq"
@@ -3826,7 +3941,7 @@ impl App {
                 self.command_mode = true;
                 self.command_input = cmd.to_string();
                 self.command_error = Some(format!(
-                    "Unknown command: '{}' (try e <path> · w [<path>] · transpose · @file.sql · clear)",
+                    "Unknown command: '{}' (try e <path> · w [<path>] · transpose · diff · @file.sql · clear)",
                     cmd
                 ));
             }
@@ -5678,7 +5793,8 @@ impl App {
                     Some(MaximizedBox::Results) => {
                         // Follows the transposed view when Alt+T is on, so
                         // the screen, clipboard, search and mouse agree.
-                        let current_res = session.displayed_results(self.transpose_results);
+                        let current_res = session
+                            .displayed_results(self.transpose_results, self.differences_only);
                         let current_res = current_res.as_deref();
                         new_results_layout = Some(render_table(
                             session,
@@ -5717,7 +5833,8 @@ impl App {
                                 );
                             }
                         }
-                        let current_res = session.displayed_results(self.transpose_results);
+                        let current_res = session
+                            .displayed_results(self.transpose_results, self.differences_only);
                         let current_res = current_res.as_deref();
                         new_results_layout = Some(render_table(
                             session,
@@ -6850,7 +6967,9 @@ mod tests {
             .unwrap_or("")
             .contains("Transposed"));
         // Displayed dims are swapped: 2 cols x 3 rows -> 4 cols x 2 rows.
-        let d = s.displayed_results(app.transpose_results).unwrap();
+        let d = s
+            .displayed_results(app.transpose_results, app.differences_only)
+            .unwrap();
         assert_eq!(d.columns, vec!["Column", "Row 1", "Row 2", "Row 3"]);
         assert_eq!(d.rows.len(), 2);
         // Toggle back restores the raw view.
@@ -6859,7 +6978,7 @@ mod tests {
         let d = app
             .session_manager
             .active_session()
-            .displayed_results(app.transpose_results)
+            .displayed_results(app.transpose_results, app.differences_only)
             .unwrap();
         assert_eq!(d.columns, vec!["A", "B"]);
     }
@@ -6883,6 +7002,71 @@ mod tests {
     }
 
     #[test]
+    fn alt_d_shows_only_columns_that_differ_across_rows() {
+        let mut app = test_app();
+        app.show_startup_help = false;
+        let mut qr = sample_results();
+        // Column B is constant; only A should survive the difference filter.
+        for row in &mut qr.rows {
+            row[1] = "same".into();
+        }
+        app.session_manager.active_session_mut().results.push(qr);
+        // From the normal view Alt+D turns on transpose + differences.
+        app.handle_key(key(KeyModifiers::ALT, KeyCode::Char('d')));
+        assert!(app.transpose_results);
+        assert!(app.differences_only);
+        {
+            let s = app.session_manager.active_session();
+            let d = s.displayed_results(true, true).unwrap();
+            assert_eq!(d.columns, vec!["Column", "Row 1", "Row 2", "Row 3"]);
+            assert_eq!(d.rows.len(), 1);
+            assert_eq!(d.rows[0][0], "A");
+        }
+        assert!(app
+            .session_manager
+            .active_session()
+            .status_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("Differences only"));
+        // Second Alt+D shows every column again but stays transposed.
+        app.handle_key(key(KeyModifiers::ALT, KeyCode::Char('D')));
+        assert!(app.transpose_results);
+        assert!(!app.differences_only);
+        assert_eq!(
+            app.session_manager
+                .active_session()
+                .displayed_results(true, app.differences_only)
+                .unwrap()
+                .rows
+                .len(),
+            2
+        );
+        // Leaving the transposed view clears the filter as well.
+        app.handle_key(key(KeyModifiers::ALT, KeyCode::Char('d')));
+        app.handle_key(key(KeyModifiers::ALT, KeyCode::Char('t')));
+        assert!(!app.transpose_results);
+        assert!(!app.differences_only);
+    }
+
+    #[test]
+    fn diff_command_toggles_and_accepts_on_off() {
+        let mut app = test_app();
+        app.show_startup_help = false;
+        app.run_command("diff", false);
+        assert!(app.transpose_results);
+        assert!(app.differences_only);
+        app.run_command("diff off", false);
+        assert!(app.transpose_results);
+        assert!(!app.differences_only);
+        app.run_command("diff on", false);
+        assert!(app.differences_only);
+        app.run_command("diff sideways", false);
+        assert!(app.command_mode);
+        assert!(app.command_error.as_deref().unwrap_or("").contains("Usage"));
+    }
+
+    #[test]
     fn transpose_copy_follows_the_view() {
         let mut app = test_app();
         app.show_startup_help = false;
@@ -6892,7 +7076,7 @@ mod tests {
         let disp = app
             .session_manager
             .active_session()
-            .displayed_results(true)
+            .displayed_results(true, false)
             .unwrap();
         assert_eq!(disp.columns[0], "Column");
         assert_eq!(disp.rows[0], vec!["A", "a1", "a2", "a3"]);

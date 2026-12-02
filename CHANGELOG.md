@@ -2,6 +2,15 @@
 
 All notable changes to frog are documented here.
 
+## [0.14.0] - 2026-12-02
+
+### Added
+- Differences-only view for transposed results: `Alt+D` (or `:diff [on|off]`)
+  keeps just the original columns whose values are not identical across the
+  loaded rows, leaving the `Column | Row 1 | Row 2 …` header in place. It is a
+  pure view filter (copy, search, mouse selection and paging follow it), and
+  pressing `Alt+D` from the normal view turns the transpose on as well.
+
 ## [0.13.0] - 2026-12-01
 
 ### Added

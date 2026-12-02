@@ -556,7 +556,7 @@ pub fn render_status_bar(
     } else if session.mode == SessionMode::Performance {
         " | 1-0/↑↓: Query | Enter/R: Run | a: Auto-5s | v: SQL | s: →Editor | Tab: Pane | F11: Zoom | F6/Esc: Back"
     } else {
-        " | Tab: Focus | Ctrl+S: Search | F2: Sessions | F4: DDL | F6: Perf | F12: Explorer | Ctrl+C: Copy | Ctrl+V: Paste | Alt+T: Transpose"
+        " | Tab: Focus | Ctrl+S: Search | F2: Sessions | F4: DDL | F6: Perf | F12: Explorer | Ctrl+C: Copy | Ctrl+V: Paste | Alt+T: Transpose | Alt+D: Differences"
     };
 
     let status_text = Line::from(vec![
@@ -2726,7 +2726,7 @@ fn help_lines() -> Vec<Line<'static>> {
         )),
         Line::from("  Ctrl+Enter / Alt+Enter / Ctrl+J / F8 / F9  Execute statement under cursor"),
         Line::from("  F5 / Ctrl+R         Execute all statements as script"),
-        Line::from("  Ctrl+:              Command bar (e.g. e file.sql · w [file] · transpose · @file.sql, @@inc, clear)"),
+        Line::from("  Ctrl+:              Command bar (e.g. e file.sql · w [file] · transpose · diff · @file.sql, @@inc, clear)"),
         Line::from("  Ctrl+C / Esc          Cancel running query, else standard copy (selection, else statement/table)"),
         Line::from(""),
         Line::from(Span::styled(
@@ -2751,6 +2751,7 @@ fn help_lines() -> Vec<Line<'static>> {
         Line::from("                      (frog also copies via OS clipboard/helpers/OSC52; the status line names which worked)"),
         Line::from("  Ctrl+D              Cycle result format: Table → Markdown → ASCII"),
         Line::from("  Alt+T               Transpose rows ↔ columns (Excel-style, loaded rows only)"),
+        Line::from("  Alt+D               Differences only: in the transposed view, hide columns whose values are identical in every loaded row (also :diff [on|off])"),
         Line::from("  Arrow keys / PgUp/PgDn  Scroll results"),
         Line::from(""),
         Line::from(Span::styled(
@@ -3766,6 +3767,7 @@ mod tests {
         let text = help_search_lines().join("\n");
         assert!(text.contains("Alt+T"), "help missing Alt+T transpose");
         assert!(text.contains("Transpose"), "help missing transpose");
+        assert!(text.contains("Alt+D"), "help missing Alt+D differences");
         assert!(text.contains("Ctrl+Z"), "help missing Ctrl+Z suspend");
         assert!(text.contains("Suspend to shell"), "help missing suspend line");
         assert!(text.contains("Ctrl+X Ctrl+F"), "help missing file open");

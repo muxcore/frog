@@ -14,7 +14,7 @@ Meet 'Frog' - A terminal-based Oracle + Postgres database client written in Rust
 - **Toad-style completion** — `Ctrl+Space` popup resolves aliases (`e.` → columns), schemas (`sc.` → tables/views), and tables; catalog metadata is cached and loaded in the background so typing never waits on the database.
 - **Toad-style Object DDL (`F4`)** — press `F4` on any object under the cursor in the SQL editor (tables, indexes, views, matviews, packages, procedures, functions, sequences, triggers, synonyms — even `alias.column` or index names inside `/*+ INDEX(...) */` hints!) or in `F12` Explorer to inspect its full syntax-highlighted DDL (`Ctrl+C`/`Y` copies, `Enter`/`i` loads into editor, `n` opens in a new tab).
 - **Performance & DBA Dashboard (`F6`)** — `btop`-inspired live health gauges, rolling activity sparklines, CPU/wait-class stacked bars, and 10 curated DBA diagnostic queries for Oracle & Postgres (blocking locks, top CPU sessions, top SQL, SGA/PGA & buffer cache memory, wait bottlenecks, tablespaces/storage, transactions/autovacuum) with inline `█████▋░░` cell graphics and one-key `s` to edit any diagnostic query in the SQL editor.
-- **Result viewer** — pretty-printed tables (Table / Markdown / ASCII), 2D scrolling, clipboard copy, pagination, and an Excel-style **transpose** (`Alt+T` or `:transpose`) that shows the original column names down the first column and each loaded row as a subsequent column. Rendering, copy, drag-selection and incremental search all follow the displayed orientation.
+- **Result viewer** — pretty-printed tables (Table / Markdown / ASCII), 2D scrolling, clipboard copy, pagination, and an Excel-style **transpose** (`Alt+T` or `:transpose`) that shows the original column names down the first column and each loaded row as a subsequent column. Rendering, copy, drag-selection and incremental search all follow the displayed orientation. `Alt+D` (`:diff`) then hides every column whose values are identical across the loaded rows, so only the differences remain.
 - **Session browser (F2)** — `v$session` / `pg_stat_activity` viewer. Pick a row to see its current SQL, `Enter` shows the explain plan (TOAD-style). Scroll/zoom the full SQL and plan panes, `a` filters ACTIVE sessions only, `s`/`S` sorts columns.
 - **DB explorer (F12)** — schema → type folders (tables, views, matviews, indexes, sequences, …) with background loading, a paged result-style preview, and one-key `SELECT * FROM` or full DDL for the selected object.
 - **Emacs-style incremental search** — `Ctrl+S` in the editor, results, explorer, session browser, DDL, performance, history and help; smart-case, with `Ctrl+S`/`Ctrl+R` to step and `Ctrl+G` to cancel.
@@ -309,6 +309,7 @@ original file mode.
 | `saveas <path>` / `save-as` | Save as |
 | `new` / `enew` | New scratch buffer (guarded) |
 | `transpose [on\|off]` / `t` | Toggle or set the transposed result view |
+| `diff [on\|off]` | Differences only: keep just the columns whose values differ between loaded rows (turns the transpose on if needed) |
 | `q` / `quit` | Quit (guarded when files are dirty) |
 | `wq [<path>]` | Save then quit |
 | `@file.sql`, `@@relative/path.sql` | Run a script (`@@` resolves relative to the including file) |
@@ -320,6 +321,7 @@ original file mode.
 |---|---|
 | `↑`/`↓`/`←`/`→`, `PgUp`/`PgDn` | Scroll rows / columns |
 | `Alt+T` | Transpose rows ↔ columns (Excel-style; only rows already loaded, no extra query) |
+| `Alt+D` | Differences only: in the transposed view, hide columns whose values are identical in every loaded row (press again to show all) |
 | `Ctrl+D` | Cycle result format: Table → Markdown → ASCII |
 | `Ctrl+F` | Fetch the next page (more rows also load automatically when scrolling near the end) |
 | `Ctrl+Y` | Copy the table selection, else the whole table |
@@ -332,6 +334,13 @@ In the transposed view `Down`/`PageDown` walk the original **columns** (the
 displayed columns), the header is `Column | Row 1 | Row 2 …`, and `Ctrl+F`
 still pages the source rows, which become new columns. Toggling the view resets
 the scroll position and selection.
+
+Press `Alt+D` (or `:diff`) to focus on differences: the transposed body keeps
+only the original columns whose values are not identical in every loaded row,
+while the `Column | Row 1 | Row 2 …` header stays. It is a pure view filter, so
+copy, search and mouse selection keep matching the screen; with a single loaded
+row there is nothing to compare and all columns stay. Press `Alt+D` again (or
+`Alt+T`) to show every column.
 
 ### Fullscreen views
 
@@ -511,7 +520,7 @@ plug in a custom clipboard bridge.
 - **DB explorer (F12)**: schema / group / object / column levels load in the background too — expanding nodes never freezes the UI; a `⟳` in the tree title marks in-flight loads.
 - **Postgres statements**: besides `SELECT`/`WITH`, `VALUES`/`TABLE`/`SHOW` and `… RETURNING` run as queries and return rows.
 - **Postgres TLS**: plaintext by default; set `PGSSLMODE=require` (`FROG_SSLMODE` alias, also via `.env`) for managed/`hostssl` servers (`prefer`/`allow` try TLS then fall back; `verify-ca`/`verify-full` verify the chain with system certs). TLS uses a vendored OpenSSL build, so frog starts even on hosts without system `libssl`/`libcrypto`; the `Ctrl+O` dialog and `F1` help show `TLS status: available` or a red `TLS NOT SUPPORTED — …` hint, and connect errors point at `PGSSLMODE`.
-- **Result transpose**: `Alt+T` (or `:transpose`) is a pure view transform over rows already in memory — it never issues another query. Column names go down the first column (`Column | Row 1 | Row 2 …`); `Ctrl+F` still pages the source rows, which appear as new columns. Rendering (Table/Markdown/ASCII), `Ctrl+Y`, drag-selection copy and incremental search all use the displayed orientation.
+- **Result transpose**: `Alt+T` (or `:transpose`) is a pure view transform over rows already in memory — it never issues another query. Column names go down the first column (`Column | Row 1 | Row 2 …`); `Ctrl+F` still pages the source rows, which appear as new columns. Rendering (Table/Markdown/ASCII), `Ctrl+Y`, drag-selection copy and incremental search all use the displayed orientation. `Alt+D` (or `:diff [on|off]`) further keeps only the original columns whose values differ across the loaded rows, leaving the header row in place — ideal for spotting what changed between similar records.
 
 ## Scripting
 
