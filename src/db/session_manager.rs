@@ -64,6 +64,16 @@ pub(crate) fn parse_history_contents(contents: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut buf = String::new();
     for line in contents.lines() {
+        // Lines escaped on write (marker-like SQL content prefixed with one
+        // space) are restored verbatim instead of acting as separators.
+        if let Some(unescaped) = line
+            .strip_prefix(' ')
+            .filter(|rest| is_history_marker(rest))
+        {
+            buf.push_str(unescaped);
+            buf.push('\n');
+            continue;
+        }
         if is_history_marker(line) {
             let stmt = buf.trim().trim_end_matches(';').to_string();
             if !stmt.is_empty() {
@@ -78,6 +88,21 @@ pub(crate) fn parse_history_contents(contents: &str) -> Vec<String> {
     let stmt = buf.trim().trim_end_matches(';').to_string();
     if !stmt.is_empty() {
         out.push(stmt);
+    }
+    out
+}
+
+/// Escape SQL content lines that would otherwise parse as history markers.
+fn escape_history_sql(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    for (i, line) in sql.lines().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        if is_history_marker(line) {
+            out.push(' ');
+        }
+        out.push_str(line);
     }
     out
 }
@@ -146,18 +171,34 @@ fn maybe_compact_history_file(path: &Path) {
     let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
     let mut compacted = String::new();
     for stmt in &entries[keep_from..] {
-        compacted.push_str(&format!("-- frog@{};\n{};\n", ts, stmt));
+        compacted.push_str(&format!("-- frog@{};\n{};\n", ts, escape_history_sql(stmt)));
     }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).write(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    if let Ok(mut f) = opts.open(path) {
+    // Atomic replace: unique temp in the same dir + fsync + rename, so a
+    // crash never leaves a truncated history file and concurrent appends
+    // (O_APPEND) are not lost between read and replace.
+    let tmp = path.with_extension(format!("frog-hist-tmp-{}", std::process::id()));
+    let write_ok = (|| -> std::io::Result<()> {
         use std::io::Write;
-        let _ = f.write_all(compacted.as_bytes());
+        ensure_history_parent(&tmp);
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        f.write_all(compacted.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })()
+    .is_ok();
+    if write_ok {
+        let _ = std::fs::rename(&tmp, path);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -167,7 +208,7 @@ pub fn append_history(sql: &str) {
     let entry = format!(
         "-- frog@{};\n{};\n",
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
-        sql.trim().trim_end_matches(';')
+        escape_history_sql(sql.trim().trim_end_matches(';'))
     );
     if let Ok(mut file) = open_history_append(&primary) {
         let _ = file.write_all(entry.as_bytes());
@@ -727,17 +768,15 @@ impl SqlEditor {
     }
 
     /// Delete the text range from `start` to `end` ((row, byte-col),
-    /// `start <= end`) and park the cursor at `start`. Joins the remaining
+    /// order-insensitive) and park the cursor at `start`. Joins the remaining
     /// head/tail lines. Endpoints are clamped and floored to char
     /// boundaries, so a stale drag-selection can never panic.
     pub fn delete_range(&mut self, start: (usize, usize), end: (usize, usize)) {
+        // Order row-major so reversed drags delete instead of no-op.
+        let (start, end) = if start <= end { (start, end) } else { (end, start) };
         // No-op for empty ranges: don't pollute the undo stack.
-        let (sr0, er0) = (start.0.min(end.0), start.0.max(end.0));
-        if sr0 == er0 {
-            let (a, b) = (start.1.min(end.1), start.1.max(end.1));
-            if a == b {
-                return;
-            }
+        if start == end {
+            return;
         }
         self.push_undo();
         let snap = |line: &str, mut col: usize| -> usize {
@@ -803,6 +842,10 @@ impl SqlEditor {
     }
 
     pub fn snap_cursor_to_char_boundary(&mut self) {
+        if self.lines.is_empty() {
+            self.lines.push(String::new());
+        }
+        self.cursor_row = self.cursor_row.min(self.lines.len().saturating_sub(1));
         let len = self.lines[self.cursor_row].len();
         self.cursor_col = self.cursor_col.min(len);
         // Floor to the previous char boundary: the cursor may sit inside a
@@ -1923,7 +1966,6 @@ pub fn transpose_query_row_filtered(qr: &QueryRow, differences_only: bool) -> Qu
         }
         rows.push(out);
     }
-    let n_trows = rows.len();
     QueryRow {
         columns,
         rows,
@@ -1937,7 +1979,9 @@ pub fn transpose_query_row_filtered(qr: &QueryRow, differences_only: bool) -> Qu
         page_offset: qr.page_offset,
         page_size: qr.page_size,
         byte_count,
-        total_fetched: n_trows,
+        // Source row count, not transposed row count (transposed rows are
+        // original columns). Viewers use this for "N rows loaded".
+        total_fetched: qr.total_fetched,
     }
 }
 
@@ -2187,11 +2231,26 @@ impl SessionManager {
         }
     }
 
+    fn clamp_active_idx(&mut self) {
+        if self.sessions.is_empty() {
+            // Invariant: at least one session always exists. Recreate it
+            // defensively instead of panicking on future drains/clears.
+            self.sessions.push(Session::new(0));
+        }
+        if self.active_idx >= self.sessions.len() {
+            self.active_idx = self.sessions.len() - 1;
+        }
+    }
+
     pub fn active_session(&self) -> &Session {
-        &self.sessions[self.active_idx]
+        // Defensive clamp: 20+ call sites index directly; a stale idx from
+        // a future drain/clear must degrade, not panic.
+        let idx = self.active_idx.min(self.sessions.len().saturating_sub(1));
+        &self.sessions[idx]
     }
 
     pub fn active_session_mut(&mut self) -> &mut Session {
+        self.clamp_active_idx();
         &mut self.sessions[self.active_idx]
     }
 
@@ -2371,13 +2430,53 @@ impl SessionManager {
         }
     }
 
+    /// Resolve the real save target, following symlinks (including dangling
+    /// ones) so dotfile-managed paths keep their link. Falls back to `target`
+    /// when nothing can be resolved.
+    fn resolve_save_target(target: &PathBuf) -> PathBuf {
+        // Fast path: existing file or working symlink.
+        if let Ok(canonical) = std::fs::canonicalize(target) {
+            return canonical;
+        }
+        // Dangling symlink or new file: canonicalize the parent and re-attach
+        // the file name (resolving the link target when possible).
+        if let Ok(link_target) = std::fs::read_link(target) {
+            let resolved = if link_target.is_absolute() {
+                link_target
+            } else if let Some(parent) = target.parent() {
+                parent.join(&link_target)
+            } else {
+                link_target
+            };
+            if let Ok(canonical) = std::fs::canonicalize(&resolved) {
+                return canonical;
+            }
+            // Dangling link target itself: write through to it via a
+            // canonicalized parent so the symlink survives.
+            if let (Some(parent), Some(name)) =
+                (resolved.parent(), resolved.file_name())
+            {
+                if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+                    return canon_parent.join(name);
+                }
+            }
+            return resolved;
+        }
+        if let (Some(parent), Some(name)) = (target.parent(), target.file_name()) {
+            if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+                return canon_parent.join(name);
+            }
+        }
+        target.clone()
+    }
+
     /// True when any tab holds unsaved editor work (quit/close guard).
     pub fn any_dirty(&self) -> bool {
         self.sessions.iter().any(|s| s.editor.dirty)
     }
 
     /// Open `raw` into the active tab's editor: size cap, binary (NUL)
-    /// rejection, UTF-8 lossy decode, CRLF normalization. Marks the buffer
+    /// rejection, strict UTF-8 decode, CRLF normalization. Marks the buffer
     /// clean with the resolved path on success.
     pub fn editor_open_file(&mut self, raw: &str) -> Result<String, String> {
         let path = Self::expand_editor_path(raw);
@@ -2396,13 +2495,29 @@ impl SessionManager {
         }
         let bytes = std::fs::read(&path)
             .map_err(|e| format!("Cannot open '{}': {}", path.display(), e))?;
+        // Re-check after read: the file may have grown between metadata and read.
+        if bytes.len() as u64 > Self::MAX_EDITOR_FILE_BYTES {
+            return Err(format!(
+                "Cannot open '{}': {} bytes exceeds {} MB limit (use an external editor)",
+                path.display(),
+                bytes.len(),
+                Self::MAX_EDITOR_FILE_BYTES / (1024 * 1024)
+            ));
+        }
         if bytes.contains(&0) {
             return Err(format!(
                 "Cannot open '{}': binary file (NUL byte found)",
                 path.display()
             ));
         }
-        let text = String::from_utf8_lossy(&bytes);
+        // Strict UTF-8: lossy conversion would corrupt the file on save
+        // (replacement chars written back over the original bytes).
+        let text = String::from_utf8(bytes.clone()).map_err(|_| {
+            format!(
+                "Cannot open '{}': not valid UTF-8 (use an external editor)",
+                path.display()
+            )
+        })?;
         let line_count = text.lines().count().max(1);
         let sess = &mut self.sessions[self.active_idx];
         sess.editor.load_file_text(path.clone(), &text);
@@ -2434,20 +2549,40 @@ impl SessionManager {
                 .map_err(|e| format!("Cannot save '{}': {}", target.display(), e))?;
         }
         let text = self.sessions[self.active_idx].editor.text();
-        // Atomic write: temp file in the same directory + rename, so a crash
-        // never leaves a half-written SQL file behind. Write through symlinks
-        // (canonicalize) so dotfile-managed paths keep their link, and carry
-        // the original mode over (a 0600 SQL file must not become 0644).
+        // Atomic write: unique temp file in the same directory + fsync +
+        // rename, so a crash never leaves a half-written SQL file behind.
+        // Write through symlinks (resolve the link, including dangling ones,
+        // so dotfile-managed paths keep their link) and carry the original
+        // mode over (a 0600 SQL file must not become 0644).
         // Falls back to a direct write when the temp path can't be created.
-        let real_target = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
-        let tmp = real_target.with_extension("frog-tmp");
-        let write_result = std::fs::write(&tmp, text.as_bytes()).and_then(|_| {
+        let real_target = Self::resolve_save_target(&target);
+        let tmp = {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0);
+            real_target.with_extension(format!(
+                "frog-tmp-{}-{}",
+                std::process::id(),
+                nanos
+            ))
+        };
+        let write_result = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp)?;
             #[cfg(unix)]
             if let Ok(meta) = std::fs::metadata(&real_target) {
-                let _ = std::fs::set_permissions(&tmp, meta.permissions());
+                let _ = f.set_permissions(meta.permissions());
             }
+            f.write_all(text.as_bytes())?;
+            f.sync_all()?;
+            drop(f);
             std::fs::rename(&tmp, &real_target)
-        });
+        })();
         if let Err(e) = write_result {
             let _ = std::fs::remove_file(&tmp);
             std::fs::write(&real_target, text.as_bytes()).map_err(|e2| {
@@ -2615,6 +2750,14 @@ impl SessionManager {
                     sess.query_history.push(trimmed.clone());
                     if crate::db::connection::is_paginatable_query_for(active_db_type, &trimmed) {
                         sess.last_sql = Some(trimmed);
+                    } else if !crate::db::connection::is_query_sql_for(
+                        active_db_type,
+                        &trimmed,
+                    ) {
+                        // DML/DDL/COMMIT etc. invalidate the stale SELECT so
+                        // Ctrl+F can't page a query that's no longer current.
+                        // (RETURNING DML keeps last_sql: it still pages.)
+                        sess.last_sql = None;
                     }
                 }
             }
@@ -2623,8 +2766,12 @@ impl SessionManager {
                 let excess = sess.query_history.len() - max_history;
                 sess.query_history.drain(0..excess);
             }
-            // Park the cursor on the most recent entry.
+            // Park the cursor on the most recent entry (guard empty when
+            // max_history=0 so consumers never index [0] of []).
             sess.history_cursor = sess.query_history.len().saturating_sub(1);
+            if sess.query_history.is_empty() {
+                sess.history_cursor = 0;
+            }
         }
 
         thread::spawn(move || {
@@ -2948,9 +3095,21 @@ impl SessionManager {
                     // Pagination continuation — append rows to the last result
                     if let Some(last) = sess.results.last_mut() {
                         if !qr.is_error {
-                            last.rows.extend(qr.rows);
-                            last.truncated = qr.truncated;
-                            last.elapsed_ms += qr.elapsed_ms;
+                            // Guard against stale/dupe pages: only append when
+                            // the offset lines up with the loaded rows.
+                            let expected = last.page_offset + last.rows.len();
+                            if qr.page_offset != expected {
+                                sess.set_status(format!(
+                                    "⚠ Ignored stale page (offset {} != loaded {})",
+                                    qr.page_offset, expected
+                                ));
+                            } else {
+                                last.rows.extend(qr.rows);
+                                last.truncated = qr.truncated;
+                                last.elapsed_ms += qr.elapsed_ms;
+                                last.byte_count += qr.byte_count;
+                                last.total_fetched += qr.total_fetched;
+                            }
                             // Keep the viewport where it is: the user is
                             // usually at the bottom when auto-paging fires,
                             // and jumping to the absolute last row would skip
@@ -2959,6 +3118,19 @@ impl SessionManager {
                             // A paged fetch failed: surface it as a status-line
                             // message instead of polluting the result list with a
                             // duplicate/error row on top of the existing data.
+                            let msg = qr
+                                .error_msg
+                                .as_deref()
+                                .unwrap_or("Failed to fetch more rows");
+                            sess.set_status(format!("⚠ {}", msg));
+                        }
+                    } else {
+                        // No result to append to (trimmed/cleared while the
+                        // page was in flight): keep it as a fresh result so
+                        // rows are never silently lost.
+                        if !qr.is_error {
+                            sess.results.push(qr);
+                        } else {
                             let msg = qr
                                 .error_msg
                                 .as_deref()
@@ -3086,12 +3258,17 @@ impl SessionManager {
         if ed.cursor_row != popup.cursor_row {
             return;
         }
-        let col = ed.cursor_col.min(ed.lines[ed.cursor_row].len());
+        let Some(line_len) = ed.lines.get(ed.cursor_row).map(|l| l.len()) else {
+            return;
+        };
+        let col = ed.cursor_col.min(line_len);
         let start = popup.word_start.min(col);
-        let line = &mut ed.lines[ed.cursor_row];
+        let line = &ed.lines[ed.cursor_row];
         if !line.is_char_boundary(start) || !line.is_char_boundary(col) {
             return;
         }
+        ed.push_undo();
+        let line = &mut ed.lines[ed.cursor_row];
         line.replace_range(start..col, &insert);
         ed.cursor_col = start + insert.len();
     }

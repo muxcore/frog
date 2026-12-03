@@ -1067,6 +1067,14 @@ impl App {
         if outcome.os {
             return format!("Copied {} ({} chars) to clipboard", what, chars);
         }
+        // Oversize OSC52 payloads are dropped by design (terminal escape
+        // limits); say so instead of a generic failure.
+        if chars > MAX_OSC52_BYTES / 4 {
+            return format!(
+                "Copy failed ({} chars): too large for terminal clipboard (OSC52 limit ~500KB) and no OS clipboard/helper — use Alt+M (Mouse:OFF) + terminal selection, or narrow the selection",
+                chars
+            );
+        }
         format!(
             "Copy failed ({} chars): no OS clipboard, helper or OSC52 — use Alt+M (Mouse:OFF) + terminal selection",
             chars
@@ -1421,7 +1429,13 @@ impl App {
     fn restore_search_origin(&mut self, origin: &SearchOrigin) {
         let s = self.session_manager.active_session_mut();
         s.editor.cursor_row = origin.editor_row.min(s.editor.lines.len().saturating_sub(1));
-        s.editor.cursor_col = origin.editor_col;
+        let line_len = s
+            .editor
+            .lines
+            .get(s.editor.cursor_row)
+            .map(|l| l.len())
+            .unwrap_or(0);
+        s.editor.cursor_col = origin.editor_col.min(line_len);
         s.editor.snap_cursor_to_char_boundary();
         s.editor.scroll_offset = origin.editor_scroll;
         s.scroll_offset = origin.results_scroll;
@@ -1783,14 +1797,21 @@ impl App {
                 session.editor_selection = None;
             }
             (SearchTarget::Results, SearchMatch::TableCell { row, col }) => {
+                // Clamp to loaded data: rows/cols may have shrunk (or the
+                // view transposed) since matches were computed; the render
+                // loop re-clamps each frame, this avoids a 1-frame jump.
+                let (n_rows, n_cols) = match session.results.last() {
+                    Some(qr) => (qr.rows.len(), qr.columns.len()),
+                    None => (0, 0),
+                };
                 match row {
                     None => {
                         session.scroll_offset = 0;
-                        session.col_scroll_offset = col;
+                        session.col_scroll_offset = col.min(n_cols.saturating_sub(1));
                     }
                     Some(r) => {
-                        session.scroll_offset = r;
-                        session.col_scroll_offset = col;
+                        session.scroll_offset = r.min(n_rows.saturating_sub(1));
+                        session.col_scroll_offset = col.min(n_cols.saturating_sub(1));
                     }
                 }
                 // Keep an old table drag-selection from hiding the match.
@@ -1820,17 +1841,16 @@ impl App {
             }
             (SearchTarget::SessionList, SearchMatch::ListRow { row }) => {
                 // `visible_session_list` order matches cursor order.
+                // Don't steal pane focus while stepping: viewport moves,
+                // focus changes only on commit (Enter).
                 session.session_view_cursor = row;
-                self.session_view_focus = SessionViewPane::List;
             }
             (SearchTarget::SessionSql, SearchMatch::Line { line, .. }) => {
                 session.sql_scroll = line;
-                self.session_view_focus = SessionViewPane::Sql;
             }
             (SearchTarget::SessionPlan, SearchMatch::Line { line, col, .. }) => {
                 session.plan_scroll = line;
                 session.plan_hscroll = col / 2;
-                self.session_view_focus = SessionViewPane::Plan;
             }
             (SearchTarget::Ddl, SearchMatch::Line { line, col, .. }) => {
                 session.ddl_scroll = line;
@@ -1838,7 +1858,6 @@ impl App {
             }
             (SearchTarget::PerfQueries, SearchMatch::ListRow { row }) => {
                 session.perf_cursor = row;
-                self.perf_focus = PerfPane::Queries;
             }
             (SearchTarget::PerfResults, SearchMatch::TableCell { row, col }) => {
                 match row {
@@ -1851,11 +1870,9 @@ impl App {
                         session.perf_col_scroll = col;
                     }
                 }
-                self.perf_focus = PerfPane::Results;
             }
             (SearchTarget::PerfSql, SearchMatch::Line { line, .. }) => {
                 session.perf_sql_scroll = line;
-                self.perf_focus = PerfPane::Sql;
             }
             (SearchTarget::History, SearchMatch::ListRow { row }) => {
                 session.history_cursor = row;
@@ -3581,7 +3598,8 @@ impl App {
 
     /// Handle input while the tmux-style command bar is open (Ctrl+:).
     fn handle_command_key(&mut self, key: event::KeyEvent) {
-        // Confirmation prompt: y/Enter run, n/Esc cancel.
+        // Confirmation prompt: y/Enter run, n/Esc cancel; other keys
+        // are ignored so a stray keystroke can't discard the typed command.
         if self.command_confirm.is_some() {
             match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
@@ -3591,12 +3609,12 @@ impl App {
                     self.command_error = None;
                     self.run_command(&cmd, true);
                 }
-                _ => {
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                     self.command_confirm = None;
-                    self.command_mode = false;
-                    self.command_input.clear();
-                    self.command_error = None;
+                    // Stay in command mode with the typed text so the user
+                    // can edit instead of retyping.
                 }
+                _ => {}
             }
             return;
         }

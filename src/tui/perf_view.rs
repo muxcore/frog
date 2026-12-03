@@ -1269,7 +1269,9 @@ fn render_perf_results_pane(
         return;
     }
 
-    let qr = qr_opt.unwrap();
+    let Some(qr) = qr_opt else {
+        return;
+    };
 
     // Markdown / ASCII modes reuse the shared table renderer cleanly.
     if result_format != ResultFormat::Table {

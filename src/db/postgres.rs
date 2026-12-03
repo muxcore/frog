@@ -24,11 +24,43 @@ pub struct PgConnection {
 /// frog's historical plaintext behavior; `require`/`verify-ca`/`verify-full`
 /// connect over TLS, `prefer`/`allow` try TLS first and fall back to NoTls.
 pub(crate) fn pg_sslmode() -> String {
-    crate::cli::env_get_public("PGSSLMODE")
+    // Real env first, then `./.env` fallback (Config::parse already applies
+    // per-setting precedence for connection fields, but PgConnection reads
+    // the mode directly, so honor `.env` here too instead of silently
+    // ignoring it).
+    let from_env = crate::cli::env_get_public("PGSSLMODE")
         .or_else(|| crate::cli::env_get_public("FROG_SSLMODE"))
         .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "disable".into())
+        .filter(|s| !s.is_empty());
+    let mode = match from_env {
+        Some(m) => m,
+        None => crate::cli::dotenv::load_dotenv()
+            .and_then(|(_, map)| {
+                map.get("PGSSLMODE")
+                    .or_else(|| map.get("FROG_SSLMODE"))
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| "disable".into()),
+    };
+    // Reject typos loudly: an unknown mode used to silently become plaintext.
+    const KNOWN: &[&str] = &[
+        "disable",
+        "prefer",
+        "allow",
+        "require",
+        "verify-ca",
+        "verify-full",
+    ];
+    if !KNOWN.contains(&mode.as_str()) {
+        eprintln!(
+            "frog: warning: unknown PGSSLMODE '{}' — using 'disable'. Expected one of: {}",
+            mode,
+            KNOWN.join(", ")
+        );
+        return "disable".into();
+    }
+    mode
 }
 
 fn sslmode_wants_tls(mode: &str) -> bool {
@@ -39,7 +71,26 @@ fn sslmode_wants_tls(mode: &str) -> bool {
 }
 
 fn sslmode_fallback_allowed(mode: &str) -> bool {
-    matches!(mode, "prefer" | "allow" | "prefer-verify")
+    matches!(mode, "prefer" | "allow")
+}
+
+/// Only handshake/network-level TLS failures may fall back to plaintext.
+/// Auth errors (wrong password, missing role, pg_hba rejection) mean the
+/// server was reachable over TLS — retrying without TLS would resend the
+/// password in cleartext and mask the real error.
+fn is_tls_fallback_retryable(err: &str) -> bool {
+    let lower = err.to_lowercase();
+    if lower.contains("password authentication failed")
+        || lower.contains("authentication failed")
+        || lower.contains("no pg_hba.conf entry")
+        || lower.contains("role")
+            && lower.contains("does not exist")
+        || lower.contains("database")
+            && lower.contains("does not exist")
+    {
+        return false;
+    }
+    true
 }
 
 /// Whether this build can initiate TLS at all. With the `vendored` feature
@@ -385,7 +436,7 @@ impl PgConnection {
         } else {
             match cfg.connect(make_tls_connector()?) {
                 Ok(client) => (client, true),
-                Err(e) if sslmode_fallback_allowed(&mode) => {
+                Err(e) if sslmode_fallback_allowed(&mode) && is_tls_fallback_retryable(&e.to_string()) => {
                     let client = cfg.connect(postgres::NoTls).map_err(|e2| {
                         anyhow::anyhow!(
                             "{}\n(TLS attempt also failed: {})",
@@ -470,6 +521,15 @@ impl PgConnection {
     }
 
     fn run_query_paged(&self, sql: &str, page_offset: usize, page_size: usize) -> QueryRow {
+        // Defensive gate: never wrap non-subquery statements (DML with
+        // RETURNING, EXPLAIN/SHOW, mutations) in SELECT * FROM (...), which
+        // would re-execute or fail. Fall back to a normal run.
+        if !crate::db::connection::is_paginatable_query_for(
+            crate::db::connection::DbType::Postgres,
+            sql,
+        ) {
+            return self.run_query(sql, page_size);
+        }
         let start = std::time::Instant::now();
         let inner_sql = sql.trim().trim_end_matches(';').trim();
         let paged_sql = format!(

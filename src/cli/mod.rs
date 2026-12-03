@@ -220,10 +220,20 @@ impl Config {
         // Non-connection settings with no clap default conflict: dotenv fills
         // in only when neither CLI nor real env provided a value (the map
         // excludes keys already present in the real environment).
-        let max_rows = dotenv_map
-            .get("FROG_MAX_ROWS")
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .unwrap_or(args.max_rows);
+        // Invalid numbers warn instead of silently falling back.
+        let max_rows = match dotenv_map.get("FROG_MAX_ROWS") {
+            Some(s) => match s.trim().parse::<usize>() {
+                Ok(n) => n,
+                Err(_) => {
+                    eprintln!(
+                        "frog: warning: ignoring invalid FROG_MAX_ROWS='{}' in .env (expected integer)",
+                        s
+                    );
+                    args.max_rows
+                }
+            },
+            None => args.max_rows,
+        };
         let autocommit = !args.no_autocommit && !dotenv_flag(&dotenv_map, "FROG_NO_AUTOCOMMIT");
         let extra_config = dotenv_map.get("FROG_CONFIG").map(PathBuf::from);
         let effective_config = args.config_file.clone().or(extra_config);
@@ -262,7 +272,7 @@ impl Config {
         if connection.user.is_empty()
             && is_default_target(&connection)
             && !cli_gave_connection()
-            && !CONN_ENV_KEYS.iter().any(|k| std::env::var_os(k).is_some())
+            && !CONN_ENV_KEYS.iter().any(|k| env_get(k).is_some())
             && !CONN_ENV_KEYS.iter().any(|k| dotenv_map.contains_key(*k))
         {
             let cwd = std::env::current_dir()
@@ -292,14 +302,36 @@ impl Config {
         // Precedence: CLI flag / FROG_SESSION_REFRESH_SECS env > FROG_SESSION_REFRESH
         // env alias > .env (either key) > config.yml defaults.session_refresh_secs
         // (alias: session_refresh) > built-in default.
+        fn parse_refresh(s: &str, src: &str) -> Option<u64> {
+            match s.trim().parse::<u64>() {
+                Ok(n) => Some(n),
+                Err(_) if !s.trim().is_empty() => {
+                    eprintln!(
+                        "frog: warning: ignoring invalid {}='{}' (expected seconds)",
+                        src, s
+                    );
+                    None
+                }
+                _ => None,
+            }
+        }
         let session_refresh_secs = args
             .session_refresh_secs
-            .or_else(|| env_get("FROG_SESSION_REFRESH").and_then(|s| s.trim().parse::<u64>().ok()))
+            .or_else(|| env_get("FROG_SESSION_REFRESH").and_then(|s| parse_refresh(&s, "FROG_SESSION_REFRESH")))
             .or_else(|| {
                 dotenv_map
                     .get("FROG_SESSION_REFRESH_SECS")
                     .or_else(|| dotenv_map.get("FROG_SESSION_REFRESH"))
-                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .and_then(|s| {
+                        parse_refresh(
+                            s,
+                            if dotenv_map.contains_key("FROG_SESSION_REFRESH_SECS") {
+                                "FROG_SESSION_REFRESH_SECS (.env)"
+                            } else {
+                                "FROG_SESSION_REFRESH (.env)"
+                            },
+                        )
+                    })
             })
             .or_else(|| {
                 config_file
@@ -412,16 +444,42 @@ impl Config {
         });
         let cs_is_tier1 = cs_tier1.is_some();
         let parsed = cs_text.as_deref().map(parse_connect_string);
-        let cs_db_type = parsed.as_ref().map(|p| p.db_type);
 
         // Tier 1: CLI flags (via clap) or real process env.
-        let t1_host = args
+        // Warn loudly on invalid numeric env instead of silently defaulting.
+        fn parse_port_env(key: &str) -> Option<u16> {
+            match env_get(key) {
+                Some(s) => match s.trim().parse::<u16>() {
+                    Ok(p) => Some(p),
+                    Err(_) => {
+                        eprintln!(
+                            "frog: warning: ignoring invalid {}='{}' (expected 1-65535)",
+                            key, s
+                        );
+                        None
+                    }
+                },
+                None => None,
+            }
+        }
+        let cli_host_explicit =
+            cli_flag_present(&["-H", "--host"]);
+        let cli_user_explicit =
+            cli_flag_present(&["-U", "--user"]);
+        let cli_port_explicit = args.port.is_some() && cli_flag_present(&["-P", "--port"]);
+        // args.host/user merge CLI + ORACLE_* env via clap; keep the raw
+        // backend-specific env values too so the backend can prefer its own.
+        let oracle_host_env = env_get("ORACLE_HOST");
+        let pg_host_env = env_get("PGHOST");
+        let oracle_user_env = env_get("ORACLE_USER");
+        let pg_user_env = env_get("PGUSER");
+        let t1_host_generic = args
             .host
             .clone()
             .filter(|s| !s.is_empty())
-            .or_else(|| env_get("PGHOST"));
-        let t1_port = args.port.or_else(|| {
-            env_get("PGPORT").and_then(|s| s.trim().parse::<u16>().ok())
+            .or_else(|| pg_host_env.clone());
+        let t1_port_generic = args.port.or_else(|| {
+            parse_port_env("PGPORT").or_else(|| parse_port_env("ORACLE_PORT"))
         });
         let t1_service = args.service.clone().filter(|s| !s.is_empty());
         let t1_database = args
@@ -429,12 +487,6 @@ impl Config {
             .clone()
             .filter(|s| !s.is_empty())
             .or_else(|| env_get("PGDATABASE"));
-        let t1_user = args
-            .user
-            .clone()
-            .filter(|s| !s.is_empty())
-            .or_else(|| env_get("PGUSER"));
-        let t1_password = env_get("ORACLE_PASSWORD").or_else(|| env_get("PGPASSWORD"));
         let t1_db_type = match args.db_type.as_deref() {
             Some(t) => match t.parse::<DbType>() {
                 Ok(db_type) => Some(db_type),
@@ -447,14 +499,36 @@ impl Config {
         };
 
         // Tier 2: `.env` map (already excludes keys set in the real env).
-        let t2_host = denv("ORACLE_HOST").or_else(|| denv("PGHOST"));
-        let t2_port = denv("ORACLE_PORT")
-            .or_else(|| denv("PGPORT"))
-            .and_then(|s| s.trim().parse::<u16>().ok());
+        fn parse_dotenv_port(v: Option<String>, key: &str) -> Option<u16> {
+            match v {
+                Some(s) => match s.trim().parse::<u16>() {
+                    Ok(p) => Some(p),
+                    Err(_) if !s.trim().is_empty() => {
+                        eprintln!(
+                            "frog: warning: ignoring invalid {}='{}' in .env (expected 1-65535)",
+                            key, s
+                        );
+                        None
+                    }
+                    _ => None,
+                },
+                None => None,
+            }
+        }
+        let t2_oracle_host = denv("ORACLE_HOST");
+        let t2_pg_host = denv("PGHOST");
+        let t2_host_generic = t2_oracle_host.clone().or(t2_pg_host.clone());
+        let t2_port_generic = parse_dotenv_port(
+            denv("ORACLE_PORT").or_else(|| denv("PGPORT")),
+            "ORACLE_PORT/PGPORT",
+        );
         let t2_service = denv("ORACLE_SERVICE");
         let t2_database = denv("PGDATABASE");
-        let t2_user = denv("ORACLE_USER").or_else(|| denv("PGUSER"));
-        let t2_password = denv("ORACLE_PASSWORD").or_else(|| denv("PGPASSWORD"));
+        let t2_oracle_user = denv("ORACLE_USER");
+        let t2_pg_user = denv("PGUSER");
+        let t2_user_generic = t2_oracle_user.clone().or(t2_pg_user.clone());
+        let t2_oracle_password = denv("ORACLE_PASSWORD");
+        let t2_pg_password = denv("PGPASSWORD");
         let t2_db_type = denv("FROG_DB_TYPE").and_then(|t| t.parse::<DbType>().ok());
 
         // Tier 3: named saved connection (`-c/--connection` from config.yml).
@@ -479,6 +553,27 @@ impl Config {
             .filter(|s| !s.is_empty());
         let t3_password = named_params.as_ref().and_then(|p| p.password.clone());
 
+        // Garbage connect strings (no usable fields) must not force the
+        // Oracle backend and defeat PG auto-detection.
+        let parsed_meaningful = parsed.as_ref().is_some_and(|p| {
+            p.host.is_some()
+                || p.port.is_some()
+                || p.service.is_some()
+                || p.database.is_some()
+                || !p.user.is_empty()
+                || p.password.is_some()
+        });
+        let cs_db_type = if parsed_meaningful {
+            parsed.as_ref().map(|p| p.db_type)
+        } else {
+            if cs_text.is_some() {
+                eprintln!(
+                    "frog: warning: ignoring unrecognized connect string (no KEY=VAL pairs or postgres:// URL found)"
+                );
+            }
+            None
+        };
+
         // Backend: tier 1 > connect string > tier 2 > named > auto-detect > oracle.
         let db_type = t1_db_type
             .or(cs_db_type)
@@ -490,10 +585,10 @@ impl Config {
             }
             let pg_set = ["PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD"]
                 .iter()
-                .any(|k| std::env::var_os(k).is_some() || dotenv.contains_key(*k));
+                .any(|k| env_get(k).is_some() || dotenv.contains_key(*k));
             let oracle_set = ["ORACLE_HOST", "ORACLE_PORT", "ORACLE_SERVICE", "ORACLE_USER"]
                 .iter()
-                .any(|k| std::env::var_os(k).is_some() || dotenv.contains_key(*k));
+                .any(|k| env_get(k).is_some() || dotenv.contains_key(*k));
             if pg_set && !oracle_set {
                 DbType::Postgres
             } else {
@@ -501,24 +596,92 @@ impl Config {
             }
         });
 
+        // Backend-aware tier-1/tier-2 picks: explicit CLI wins outright;
+        // otherwise the active backend's env vars beat the other backend's.
+        // (Previously ORACLE_* always beat PG* even for postgres targets.)
+        let (t1_host, t1_port, t1_user, t1_password_be, t2_host, t2_port, t2_user, t2_password_be) =
+            match db_type {
+                DbType::Postgres => (
+                    if cli_host_explicit {
+                        t1_host_generic.clone()
+                    } else {
+                        pg_host_env.clone().or(t1_host_generic.clone())
+                    },
+                    if cli_port_explicit {
+                        t1_port_generic
+                    } else {
+                        parse_port_env("PGPORT").or(t1_port_generic)
+                    },
+                    if cli_user_explicit {
+                        args.user.clone().filter(|s| !s.is_empty())
+                    } else {
+                        pg_user_env.clone().or_else(|| {
+                            args.user.clone().filter(|s| !s.is_empty())
+                        })
+                    },
+                    env_get("PGPASSWORD").or_else(|| env_get("ORACLE_PASSWORD")),
+                    t2_pg_host.clone().or(t2_host_generic.clone()),
+                    parse_dotenv_port(denv("PGPORT"), "PGPORT")
+                        .or(t2_port_generic),
+                    t2_pg_user.clone().or(t2_user_generic.clone()),
+                    t2_pg_password.clone().or(t2_oracle_password.clone()),
+                ),
+                DbType::Oracle => (
+                    if cli_host_explicit {
+                        t1_host_generic.clone()
+                    } else {
+                        oracle_host_env.clone().or(t1_host_generic.clone())
+                    },
+                    t1_port_generic,
+                    if cli_user_explicit {
+                        args.user.clone().filter(|s| !s.is_empty())
+                    } else {
+                        oracle_user_env.clone().or_else(|| {
+                            args.user.clone().filter(|s| !s.is_empty())
+                        })
+                    },
+                    env_get("ORACLE_PASSWORD").or_else(|| env_get("PGPASSWORD")),
+                    t2_oracle_host.clone().or(t2_host_generic.clone()),
+                    t2_port_generic,
+                    t2_oracle_user.clone().or(t2_user_generic.clone()),
+                    t2_oracle_password.clone().or(t2_pg_password.clone()),
+                ),
+            };
+
         // A connect descriptor belongs to its backend: when the final backend
         // differs from the descriptor's, its host/port are dropped (tier-1
         // values always survive). Names (service/database) are kept, since
         // `-S` doubles as a dbname alias.
         let (cs_host, cs_port) = match parsed.as_ref() {
-            Some(p) if p.db_type == db_type => (p.host.clone(), p.port),
+            Some(p) if parsed_meaningful && p.db_type == db_type => (p.host.clone(), p.port),
             // A connect descriptor belongs to its own backend: on a backend
-            // switch its endpoint is dropped (names are kept, see above).
-            Some(_) => (None, None),
-            None => (None, None),
+            // switch (or garbage input) its endpoint is dropped (names are
+            // kept, see above).
+            _ => (None, None),
         };
-        let cs_service = parsed.as_ref().and_then(|p| p.service.clone());
-        let cs_database = parsed.as_ref().and_then(|p| p.database.clone());
-        let cs_user = parsed
-            .as_ref()
-            .map(|p| p.user.clone())
-            .filter(|s| !s.is_empty());
-        let cs_password = parsed.as_ref().and_then(|p| p.password.clone());
+        let cs_service = if parsed_meaningful {
+            parsed.as_ref().and_then(|p| p.service.clone())
+        } else {
+            None
+        };
+        let cs_database = if parsed_meaningful {
+            parsed.as_ref().and_then(|p| p.database.clone())
+        } else {
+            None
+        };
+        let cs_user = if parsed_meaningful {
+            parsed
+                .as_ref()
+                .map(|p| p.user.clone())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let cs_password = if parsed_meaningful {
+            parsed.as_ref().and_then(|p| p.password.clone())
+        } else {
+            None
+        };
 
         let host = t1_host
             .or(cs_host)
@@ -545,12 +708,13 @@ impl Config {
             .or(t2_user)
             .or(t3_user)
             .unwrap_or_default();
-        // Password order: tier-1 connect string > tier-1 env > tier-2
-        // connect string > tier-2 env > named entry.
-        let password = (if cs_is_tier1 { cs_password.clone() } else { None })
-            .or(t1_password)
+        // Password order: explicit tier-1 env > tier-1 connect string >
+        // tier-2 connect string > tier-2 env > named entry. A connect string
+        // never overrides explicit password env vars (per-setting precedence).
+        let password = t1_password_be
+            .or(if cs_is_tier1 { cs_password.clone() } else { None })
             .or(if cs_is_tier1 { None } else { cs_password })
-            .or(t2_password)
+            .or(t2_password_be)
             .or(t3_password);
 
         match db_type {
@@ -636,6 +800,21 @@ fn cli_gave_connection() -> bool {
     })
 }
 
+/// Whether any of the given CLI flags was passed explicitly (exact, `=value`,
+/// or short-flag-attached `-Hvalue` form).
+fn cli_flag_present(names: &[&str]) -> bool {
+    std::env::args().skip(1).any(|a| {
+        names.iter().any(|f| {
+            if f.starts_with("--") {
+                a == *f || a.starts_with(&format!("{}=", f))
+            } else {
+                // Short flag: `-H`, `-H=value`, or attached `-Hvalue`.
+                a == *f || a.starts_with(&format!("{}=", f)) || (a.starts_with(f) && a.len() > f.len() && !a.starts_with("--"))
+            }
+        })
+    })
+}
+
 /// Real (process) env var, ignoring empty values. (The `.env` map is never
 /// injected into the process env, so this is always the real environment.)
 fn env_get(key: &str) -> Option<String> {
@@ -688,6 +867,11 @@ fn percent_decode(s: &str) -> String {
                 out.push((hi << 4) | lo);
                 i += 3;
                 continue;
+            } else {
+                // Stray '%' (not hex): keep it verbatim instead of dropping.
+                out.push(bytes[i]);
+                i += 1;
+                continue;
             }
         }
         out.push(bytes[i]);
@@ -700,8 +884,19 @@ fn parse_postgres_url(cs: &str) -> Option<ParsedConnect> {
     let rest = cs
         .strip_prefix("postgres://")
         .or_else(|| cs.strip_prefix("postgresql://"))?;
-    // Split off query params (?sslmode=...) — ignored in v1 (NoTls).
-    let rest = rest.split('?').next().unwrap_or(rest);
+    // Query params (?sslmode=...) are not part of the endpoint: PGSSLMODE /
+    // FROG_SSLMODE control TLS. Warn instead of silently dropping them.
+    let (rest, query) = match rest.split_once('?') {
+        Some((r, q)) => (r, Some(q)),
+        None => (rest, None),
+    };
+    if let Some(q) = query {
+        if q.to_ascii_lowercase().contains("sslmode") {
+            eprintln!(
+                "frog: warning: '?sslmode=…' in the URL is ignored — set PGSSLMODE (or FROG_SSLMODE) instead"
+            );
+        }
+    }
     // [user[:password]@]host[:port][/dbname]
     let (auth, hostpart) = match rest.rsplit_once('@') {
         Some((a, h)) => (a, h),
@@ -722,15 +917,51 @@ fn parse_postgres_url(cs: &str) -> Option<ParsedConnect> {
         match after_open.split_once(']') {
             Some((ipv6, tail)) => (
                 (!ipv6.is_empty()).then(|| ipv6.to_string()),
-                tail.strip_prefix(':').and_then(|p| p.parse::<u16>().ok()),
+                tail.strip_prefix(':').and_then(|p| {
+                    if p.is_empty() {
+                        None
+                    } else {
+                        match p.parse::<u16>() {
+                            Ok(n) => Some(n),
+                            Err(_) => {
+                                eprintln!(
+                                    "frog: warning: ignoring invalid port ':{}' in URL",
+                                    p
+                                );
+                                None
+                            }
+                        }
+                    }
+                }),
             ),
-            None => (Some(hostport.to_string()), None),
+            // Unbalanced '[': reject the endpoint instead of passing
+            // brackets to the driver (which would fail confusingly).
+            None => {
+                eprintln!(
+                    "frog: warning: ignoring malformed IPv6 host '{}' (missing ']')",
+                    hostport
+                );
+                (None, None)
+            }
         }
     } else {
         match hostport.rsplit_once(':') {
             Some((h, p)) => (
                 (!h.is_empty()).then(|| percent_decode(h)),
-                p.parse::<u16>().ok(),
+                if p.is_empty() {
+                    None
+                } else {
+                    match p.parse::<u16>() {
+                        Ok(n) => Some(n),
+                        Err(_) => {
+                            eprintln!(
+                                "frog: warning: ignoring invalid port ':{}' in URL",
+                                p
+                            );
+                            None
+                        }
+                    }
+                },
             ),
             None => ((!hostport.is_empty()).then(|| percent_decode(hostport)), None),
         }
@@ -764,18 +995,28 @@ fn parse_connect_string(cs: &str) -> ParsedConnect {
     for part in normalized.split(';') {
         // split_once keeps '=' inside values (e.g. base64 passwords).
         if let Some((key, value)) = part.trim().split_once('=') {
-            match key.to_ascii_uppercase().as_str() {
+            match key.trim().to_ascii_uppercase().as_str() {
                 "HOST" => host = Some(value.trim().to_string()),
-                "PORT" => port = value.trim().parse::<u16>().ok(),
+                "PORT" => match value.trim().parse::<u16>() {
+                    Ok(p) => port = Some(p),
+                    Err(_) if !value.trim().is_empty() => eprintln!(
+                        "frog: warning: ignoring invalid PORT '{}' in connect string",
+                        value.trim()
+                    ),
+                    _ => {}
+                },
                 "SERVICE_NAME" | "SERVICE" => service = Some(value.trim().to_string()),
                 "DATABASE" | "DBNAME" | "DB" => database = Some(value.trim().to_string()),
                 "DB_TYPE" | "DBTYPE" | "TYPE" => {
-                    if let Ok(t) = value.parse::<DbType>() {
+                    if let Ok(t) = value.trim().parse::<DbType>() {
                         db_type = Some(t);
                     }
                 }
                 "USER" => user = value.trim().to_string(),
-                "PASSWORD" => password = Some(value.to_string()),
+                // Surrounding whitespace around the value is a separator,
+                // not part of the password (use a URL-encoded connect string
+                // if the password itself starts/ends with spaces).
+                "PASSWORD" => password = Some(value.trim().to_string()),
                 _ => {}
             }
         }
@@ -822,7 +1063,10 @@ fn load_config_file(path: Option<&Path>) -> Option<ConfigFile> {
 
     // Surface config load/parse problems on stderr instead of silently using
     // defaults, so misconfiguration isn't invisible to the user.
+    // Try every candidate: an unreadable/unparseable config.yml falls
+    // through to config.yaml instead of discarding the whole file.
     let mut found_missing = Vec::new();
+    let mut last_error: Option<String> = None;
     for p in &try_paths {
         if !p.exists() {
             found_missing.push(p.clone());
@@ -830,25 +1074,33 @@ fn load_config_file(path: Option<&Path>) -> Option<ConfigFile> {
         }
         match std::fs::read_to_string(p) {
             Ok(contents) => match serde_yaml::from_str::<ConfigFile>(&contents) {
-                Ok(cfg) => return Some(cfg),
+                Ok(cfg) => {
+                    if let Some(err) = last_error.take() {
+                        eprintln!("frog: warning: {}", err);
+                    }
+                    return Some(cfg);
+                }
                 Err(e) => {
-                    eprintln!(
-                        "frog: warning: could not parse config '{}': {}",
+                    last_error = Some(format!(
+                        "could not parse config '{}': {}",
                         p.display(),
                         e
-                    );
-                    return None;
+                    ));
+                    continue;
                 }
             },
             Err(e) => {
-                eprintln!(
-                    "frog: warning: could not read config '{}': {}",
+                last_error = Some(format!(
+                    "could not read config '{}': {}",
                     p.display(),
                     e
-                );
-                return None;
+                ));
+                continue;
             }
         }
+    }
+    if let Some(err) = last_error {
+        eprintln!("frog: warning: {}", err);
     }
 
     // An explicit -f path that doesn't exist is a hard error worth flagging.

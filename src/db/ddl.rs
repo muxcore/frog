@@ -88,7 +88,7 @@ pub fn extract_ddl_target(
     // Optimizer hints (`/*+ INDEX(e idx_emp) */` or `--+ ...`): re-scan the
     // comment body so pressing F4 on an index name inside a hint works too.
     for tok in &tokens {
-        if tok.kind == TokenKind::Comment && rel_cursor >= tok.start && rel_cursor <= tok.end {
+        if tok.kind == TokenKind::Comment && rel_cursor >= tok.start && rel_cursor < tok.end {
             if let Some(target) = extract_from_comment(stmt, tok, rel_cursor, cursor, text, dialect)
             {
                 return Some(target);
@@ -250,13 +250,17 @@ fn parts_to_direct_target(parts: &[WordPart]) -> Option<DdlTarget> {
             name_quoted: parts[1].quoted,
             kind_hint: None,
         }),
-        _ => Some(DdlTarget {
+        // 3 parts is usually `schema.table.column` (want schema.table);
+        // 4+ parts (db.schema.table.column, links, …) are ambiguous:
+        // return None instead of describing the wrong object.
+        3 => Some(DdlTarget {
             schema: Some(parts[0].text.clone()),
             schema_quoted: parts[0].quoted,
             name: parts[1].text.clone(),
             name_quoted: parts[1].quoted,
             kind_hint: None,
         }),
+        _ => None,
     }
 }
 

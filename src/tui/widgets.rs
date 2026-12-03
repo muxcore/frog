@@ -842,7 +842,9 @@ pub fn render_completion_popup(
     let gutter = if show_gutter { 4 } else { 0 };
     let frame: u16 = if show_gutter { 1 } else { 0 };
     let visible_row = ed.cursor_row.saturating_sub(ed.scroll_offset);
-    let line = &ed.lines[ed.cursor_row];
+    let Some(line) = ed.lines.get(ed.cursor_row) else {
+        return;
+    };
     let mut col = ed.cursor_col.min(line.len());
     while col > 0 && !line.is_char_boundary(col) {
         col -= 1;
@@ -3325,7 +3327,9 @@ fn explorer_tree_line(
     };
     let text: String = match row {
         ExplorerRow::Schema { idx } => {
-            let s = &sess.explorer_schemas[*idx];
+            let Some(s) = sess.explorer_schemas.get(*idx) else {
+                return Line::from("…");
+            };
             let glyph = if s.expanded { "▾" } else { "▸" };
             match s.groups.as_ref() {
                 Some(g) => format!("{} {} ({} types)", glyph, s.name, g.len()),
@@ -3333,7 +3337,14 @@ fn explorer_tree_line(
             }
         }
         ExplorerRow::Group { sidx, gidx } => {
-            let g = &sess.explorer_schemas[*sidx].groups.as_ref().unwrap()[*gidx];
+            let Some(g) = sess
+                .explorer_schemas
+                .get(*sidx)
+                .and_then(|s| s.groups.as_ref())
+                .and_then(|gs| gs.get(*gidx))
+            else {
+                return Line::from("…");
+            };
             let glyph = if g.expanded { "▾" } else { "▸" };
             let loaded = g.objects.as_ref().map(|o| o.len()).unwrap_or(0);
             if g.objects.is_some() {
@@ -3343,10 +3354,16 @@ fn explorer_tree_line(
             }
         }
         ExplorerRow::Table { sidx, gidx, tidx } => {
-            let t = &sess.explorer_schemas[*sidx].groups.as_ref().unwrap()[*gidx]
-                .objects
-                .as_ref()
-                .unwrap()[*tidx];
+            let Some(t) = sess
+                .explorer_schemas
+                .get(*sidx)
+                .and_then(|s| s.groups.as_ref())
+                .and_then(|gs| gs.get(*gidx))
+                .and_then(|g| g.objects.as_ref())
+                .and_then(|os| os.get(*tidx))
+            else {
+                return Line::from("…");
+            };
             if t.is_expandable() {
                 let glyph = if t.expanded { "▾" } else { "▸" };
                 format!("    {} {} [{}]", glyph, t.name, t.kind)
@@ -3360,13 +3377,18 @@ fn explorer_tree_line(
             tidx,
             cidx,
         } => {
-            let c = &sess.explorer_schemas[*sidx].groups.as_ref().unwrap()[*gidx]
-                .objects
-                .as_ref()
-                .unwrap()[*tidx]
-                .columns
-                .as_ref()
-                .unwrap()[*cidx];
+            let Some(c) = sess
+                .explorer_schemas
+                .get(*sidx)
+                .and_then(|s| s.groups.as_ref())
+                .and_then(|gs| gs.get(*gidx))
+                .and_then(|g| g.objects.as_ref())
+                .and_then(|os| os.get(*tidx))
+                .and_then(|t| t.columns.as_ref())
+                .and_then(|cs| cs.get(*cidx))
+            else {
+                return Line::from("…");
+            };
             format!(
                 "      • {} {}{}",
                 c.name,

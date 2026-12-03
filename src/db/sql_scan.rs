@@ -439,7 +439,10 @@ pub struct WordContext {
 /// `line`. Handles `e.`, `e.emp`, `sc.emp.e`, quoted identifiers and the
 /// "cursor inside a string/comment" case.
 pub fn word_before(line: &str, cursor_col: usize) -> WordContext {
-    let cursor_col = cursor_col.min(line.len());
+    let mut cursor_col = cursor_col.min(line.len());
+    while cursor_col > 0 && !line.is_char_boundary(cursor_col) {
+        cursor_col -= 1;
+    }
     let text = &line[..cursor_col];
     let tokens = tokenize(text);
 
@@ -750,20 +753,36 @@ pub fn statement_ranges(text: &str) -> Vec<(usize, usize, String)> {
         }
         if in_single {
             if c == b'\'' {
-                in_single = false;
-            } else if c == b'\n' {
-                line_start = i + 1;
+                // SQL escapes a quote by doubling it (''), same as tokenize().
+                if i + 1 < len && bytes[i + 1] == b'\'' {
+                    i += 2;
+                } else {
+                    in_single = false;
+                    i += 1;
+                }
+            } else {
+                if c == b'\n' {
+                    line_start = i + 1;
+                }
+                i += 1;
             }
-            i += 1;
             continue;
         }
         if in_double {
+            // Quoted identifiers escape with "".
             if c == b'"' {
-                in_double = false;
-            } else if c == b'\n' {
-                line_start = i + 1;
+                if i + 1 < len && bytes[i + 1] == b'"' {
+                    i += 2;
+                } else {
+                    in_double = false;
+                    i += 1;
+                }
+            } else {
+                if c == b'\n' {
+                    line_start = i + 1;
+                }
+                i += 1;
             }
-            i += 1;
             continue;
         }
 
@@ -823,13 +842,28 @@ pub fn statement_ranges(text: &str) -> Vec<(usize, usize, String)> {
                 let acc = text[start..i].trim();
                 // Postgres routines (`CREATE FUNCTION ... AS $$ ... $$ LANGUAGE plpgsql;`)
                 // wrap internal semicolons in dollar quotes and terminate at the outer `;`.
+                // Fast path: only PL/SQL-looking heads need the tokenize scan;
+                // plain SELECT/DML streams never pay the O(n²) re-tokenize.
                 let keep_collecting = if !saw_dollar_quote && !acc.is_empty() {
-                    let all_toks = tokenize(acc);
-                    let non_comment: Vec<&Token> = all_toks
-                        .iter()
-                        .filter(|t| t.kind != TokenKind::Comment)
-                        .collect();
-                    is_plsql_block_tokens(&non_comment) && !plsql_block_complete(&non_comment)
+                    let head = acc
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_uppercase();
+                    let looks_plsql = matches!(
+                        head.as_str(),
+                        "DECLARE" | "BEGIN" | "CREATE" | "PROCEDURE" | "FUNCTION" | "PACKAGE" | "TRIGGER"
+                    );
+                    if !looks_plsql {
+                        false
+                    } else {
+                        let all_toks = tokenize(acc);
+                        let non_comment: Vec<&Token> = all_toks
+                            .iter()
+                            .filter(|t| t.kind != TokenKind::Comment)
+                            .collect();
+                        is_plsql_block_tokens(&non_comment) && !plsql_block_complete(&non_comment)
+                    }
                 } else {
                     false
                 };
@@ -948,8 +982,7 @@ mod tests {
     }
 
     #[test]
-    fn statement_ranges_handles_plsql_end_labels_case_and_packages() {
-        // Named PL/SQL ending (`END my_proc;`) terminates cleanly without swallowing next query.
+    fn statement_ranges_handles_plsql_end_labels_case_and_packages() {        // Named PL/SQL ending (`END my_proc;`) terminates cleanly without swallowing next query.
         let named = statement_ranges(
             "CREATE OR REPLACE PROCEDURE my_proc AS\nBEGIN\n  NULL;\nEND my_proc;\nSELECT 1 FROM dual;",
         );
@@ -978,5 +1011,26 @@ mod tests {
         let pg_enum = statement_ranges("CREATE TYPE mood AS ENUM ('sad', 'happy');\nSELECT 1;");
         assert_eq!(pg_enum.len(), 2);
         assert_eq!(pg_enum[1].2, "SELECT 1");
+    }
+
+    #[test]
+    fn statement_ranges_respects_doubled_quote_escapes() {
+        // '' inside a string does not end it: the ';' stays inside.
+        let r = statement_ranges("SELECT 'a'';b'; SELECT 2;");
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0].2, "SELECT 'a'';b'");
+        assert_eq!(r[1].2, "SELECT 2");
+        // "" inside a quoted identifier does not end it either.
+        let r2 = statement_ranges("SELECT \"a\"\";b\" FROM t; SELECT 2;");
+        assert_eq!(r2.len(), 2);
+        assert_eq!(r2[1].2, "SELECT 2");
+    }
+
+    #[test]
+    fn word_before_floors_to_char_boundary() {
+        // 'é' is 2 bytes: cursor_col=1 is mid-char and must not panic.
+        let line = "é";
+        let w = word_before(line, 1);
+        assert_eq!(w.start, 0);
     }
 }

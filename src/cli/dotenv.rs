@@ -38,15 +38,34 @@ pub struct DotEnvInfo {
 }
 
 /// Parse `.env`-style contents: `KEY=VALUE` lines, `#` comments, optional
-/// `export ` prefix and matching single/double quotes around values.
+/// `export` prefix and matching single/double quotes around values.
+/// Unquoted inline ` # comment` suffixes are stripped; quoted values keep
+/// their content verbatim.
 fn parse_dotenv(contents: &str) -> Vec<(String, String)> {
+    fn strip_inline_comment(value: &str) -> &str {
+        // Find a '#' preceded by whitespace (or at start) outside quotes.
+        // parse_dotenv only calls this for unquoted values, so a simple scan
+        // is enough: values with quotes were already handled above.
+        let mut prev_is_space = true;
+        for (i, c) in value.char_indices() {
+            if c == '#' && prev_is_space {
+                return value[..i].trim_end();
+            }
+            prev_is_space = c.is_whitespace();
+        }
+        value
+    }
     let mut out = Vec::new();
     for line in contents.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let line = line.strip_prefix("export ").unwrap_or(line).trim_start();
+        // `export KEY=..`, `export  KEY=..`, `export\tKEY=..`.
+        let line = match line.strip_prefix("export") {
+            Some(rest) if rest.starts_with(char::is_whitespace) => rest.trim_start(),
+            _ => line,
+        };
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
@@ -56,12 +75,12 @@ fn parse_dotenv(contents: &str) -> Vec<(String, String)> {
         }
         let value = value.trim();
         let value = if value.len() >= 2
-            && ((value.starts_with('"') && value.ends_with('"'))
-                || (value.starts_with('\'') && value.ends_with('\'')))
+            && ((value.starts_with('"') && value.ends_with('"') && value.len() > 1)
+                || (value.starts_with('\'') && value.ends_with('\'') && value.len() > 1))
         {
             &value[1..value.len() - 1]
         } else {
-            value
+            strip_inline_comment(value)
         };
         out.push((key.to_string(), value.to_string()));
     }
@@ -82,6 +101,12 @@ pub fn load_dotenv() -> Option<(DotEnvInfo, HashMap<String, String>)> {
 }
 
 fn load_from(path: &Path) -> Option<(DotEnvInfo, HashMap<String, String>)> {
+    // Cap the file size: a multi-GB `.env` (or device node) must not blow up startup.
+    const MAX_DOTENV_BYTES: u64 = 1024 * 1024;
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > MAX_DOTENV_BYTES {
+        return None;
+    }
     let contents = std::fs::read_to_string(path).ok()?;
     let mut info = DotEnvInfo {
         path: path.to_path_buf(),
@@ -89,15 +114,27 @@ fn load_from(path: &Path) -> Option<(DotEnvInfo, HashMap<String, String>)> {
         overridden: Vec::new(),
     };
     let mut map = HashMap::new();
+    // Empty real-env values count as absent everywhere else in resolution
+    // (env_get filters them), so they must not block `.env` here either.
+    let real_set = |key: &str| {
+        std::env::var(key)
+            .ok()
+            .is_some_and(|s| !s.is_empty())
+    };
     for (key, value) in parse_dotenv(&contents) {
         if !ENV_KEYS.contains(&key.as_str()) {
             continue;
         }
-        if std::env::var_os(&key).is_some() {
-            info.overridden.push(key);
+        if real_set(&key) {
+            if !info.overridden.contains(&key) {
+                info.overridden.push(key);
+            }
             continue;
         }
-        info.applied.push(key.clone());
+        // Last wins on duplicates; count each key once in `applied`.
+        if !map.contains_key(&key) {
+            info.applied.push(key.clone());
+        }
         map.insert(key, value);
     }
     Some((info, map))

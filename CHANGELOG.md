@@ -2,6 +2,22 @@
 
 All notable changes to frog are documented here.
 
+## [0.15.0] - 2026-12-03
+
+### Fixed
+- SQL splitter honors `''` / `""` doubled escapes (no more split inside string literals/identifiers); `word_before` floors to char boundaries; plain statements skip the PL/SQL re-tokenize pass.
+- Completion insert now goes through undo (undoable, marks buffer dirty); stale popups and out-of-range editor rows can't panic; command-bar confirm only answers `y/Y/Enter`/`n/N/Esc` instead of wiping the typed command on any key.
+- History marker lines inside SQL are escaped (no more split entries); compaction is temp-file + fsync + rename with unique names and `0o600`.
+- File open rejects non-UTF8 strictly and re-checks the 2 MB cap after read; save writes through symlinks (incl. dangling), uses unique temp names, fsyncs before rename and preserves mode.
+- Explorer render uses `.get()` chains (stale async indices show `…`, never panic); completion popup bounds-checked; `Ctrl+G` restores a clamped cursor column.
+- Connect-string parsing trims `KEY = VAL` spacing, warns on invalid `PORT`/URL ports, trims password separators; explicit `*_PASSWORD` env beats connect-string passwords per documented precedence.
+- `DATABASE_URL`/connect-string garbage no longer forces the Oracle backend; Postgres prefers `PG*` vars and Oracle prefers `ORACLE_*` (explicit CLI still wins outright).
+- Postgres TLS: `.env` `PGSSLMODE` honored, unknown modes warn instead of silent plaintext, `?sslmode=` in URLs warns, `prefer`/`allow` no longer fall back to plaintext on auth errors.
+- Paged queries refuse to wrap non-subquery statements; page append updates byte/total accounting, rejects stale offsets and keeps orphaned pages instead of dropping rows; `last_sql` cleared on DML/DDL; `max_history=0` guarded; `active_idx` clamped.
+- `config.yml`/`config.yaml` fallback tries both files; invalid `FROG_MAX_ROWS` / session-refresh values warn; config-hint empty-env check fixed.
+- Search stepping no longer steals pane focus; results scroll clamped to loaded data; DDL comment dead-zone fixed to half-open; ambiguous 4+-part standalone targets return `None`.
+- `is_query_sql_for(Postgres)` detects `RETURNING` via token scan (string/comment safe); dotenv strips unquoted inline comments, handles `export<TAB>`, dedupes keys, caps file size, and treats empty real env as absent.
+
 ## [0.14.0] - 2026-12-02
 
 ### Added

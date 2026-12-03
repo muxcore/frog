@@ -407,7 +407,15 @@ pub fn is_query_sql_for(db_type: DbType, trimmed: &str) -> bool {
                 || starts_with_keyword(&upper, "DESCRIBE")
                 || starts_with_keyword(&upper, "EXPLAIN")
                 // INSERT/UPDATE/DELETE ... RETURNING yields rows in Postgres.
-                || upper.contains("RETURNING")
+                // Token-scan so string literals/comments containing the word
+                // don't misclassify (e.g. SET c='RETURNING').
+                || crate::db::sql_scan::tokenize(trimmed).iter().any(|t| {
+                    matches!(
+                        t.kind,
+                        crate::db::sql_scan::TokenKind::Keyword
+                            | crate::db::sql_scan::TokenKind::Ident { .. }
+                    ) && t.text.eq_ignore_ascii_case("RETURNING")
+                })
         }
     }
 }
@@ -528,6 +536,10 @@ impl OracleConnection {
     }
 
     pub fn execute_query_paged(&self, sql: &str, page_offset: usize, page_size: usize) -> QueryRow {
+        // Defensive gate: never wrap non-subquery statements for paging.
+        if !is_paginatable_query_for(DbType::Oracle, sql) {
+            return self.execute_query(sql, page_size);
+        }
         let start = std::time::Instant::now();
         let (paged_sql, skip_col) = oracle_paged_sql(sql, page_offset, page_size);
 
