@@ -321,6 +321,11 @@ pub struct OracleConnection {
     pub conn: Connection,
     /// Display string used for `NULL` cell values (from UiConfig).
     pub null_display: String,
+    /// Whether user DML statements auto-commit. Kept on the wrapper instead of
+    /// `oracle::Connection::set_autocommit(true)` so internal multi-step
+    /// operations like `EXPLAIN PLAN` + `DBMS_XPLAN.DISPLAY` (whose default
+    /// `SYS.PLAN_TABLE$` is `ON COMMIT DELETE ROWS`) don't wipe their own rows.
+    pub autocommit: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -505,11 +510,13 @@ pub fn is_query_sql_for(db_type: DbType, trimmed: &str) -> bool {
                 // Token-scan so string literals/comments containing the word
                 // don't misclassify (e.g. SET c='RETURNING').
                 || crate::db::sql_scan::tokenize(trimmed).iter().any(|t| {
-                    matches!(
-                        t.kind,
-                        crate::db::sql_scan::TokenKind::Keyword
-                            | crate::db::sql_scan::TokenKind::Ident { .. }
-                    ) && t.text.eq_ignore_ascii_case("RETURNING")
+                    !t.is_quoted()
+                        && matches!(
+                            t.kind,
+                            crate::db::sql_scan::TokenKind::Keyword
+                                | crate::db::sql_scan::TokenKind::Ident { .. }
+                        )
+                        && t.text.eq_ignore_ascii_case("RETURNING")
                 })
         }
     }
@@ -521,7 +528,7 @@ pub fn is_query_sql_for(db_type: DbType, trimmed: &str) -> bool {
 /// mutations or wraps non-subquery commands in `SELECT * FROM (...)`.
 pub fn is_paginatable_query_for(db_type: DbType, trimmed: &str) -> bool {
     let upper = strip_leading_comments(trimmed).to_uppercase();
-    match db_type {
+    let starts_ok = match db_type {
         DbType::Oracle => {
             starts_with_keyword(&upper, "SELECT") || starts_with_keyword(&upper, "WITH")
         }
@@ -531,7 +538,81 @@ pub fn is_paginatable_query_for(db_type: DbType, trimmed: &str) -> bool {
                 || starts_with_keyword(&upper, "VALUES")
                 || starts_with_keyword(&upper, "TABLE")
         }
+    };
+    if !starts_ok {
+        return false;
     }
+    let all = crate::db::sql_scan::tokenize(trimmed);
+    let toks: Vec<_> = all
+        .iter()
+        .filter(|t| t.kind != crate::db::sql_scan::TokenKind::Comment)
+        .collect();
+    let word = |idx: usize| -> Option<&str> {
+        toks.get(idx)
+            .filter(|t| {
+                !t.is_quoted()
+                    && matches!(
+                        t.kind,
+                        crate::db::sql_scan::TokenKind::Keyword
+                            | crate::db::sql_scan::TokenKind::Ident { .. }
+                    )
+            })
+            .map(|t| t.text.as_str())
+    };
+    // Never wrap row-locking queries (`FOR UPDATE` / `FOR SHARE` / `FOR NO KEY UPDATE` / `FOR KEY SHARE`)
+    // in a pagination wrapper: re-fetching pages would re-lock or fail in subqueries.
+    let locks_rows = (0..toks.len().saturating_sub(1)).any(|i| {
+        word(i).is_some_and(|w| w.eq_ignore_ascii_case("FOR"))
+            && word(i + 1).is_some_and(|w| {
+                w.eq_ignore_ascii_case("UPDATE")
+                    || w.eq_ignore_ascii_case("SHARE")
+                    || w.eq_ignore_ascii_case("NO")
+                    || w.eq_ignore_ascii_case("KEY")
+            })
+    });
+    if locks_rows {
+        return false;
+    }
+    if db_type == DbType::Postgres {
+        // Data-modifying CTEs (`WITH d AS (DELETE ... RETURNING *) SELECT ...`)
+        // cannot be wrapped in a subquery (0A000) and must not be re-executed.
+        let mutates = toks.iter().any(|t| {
+            !t.is_quoted()
+                && matches!(
+                    t.kind,
+                    crate::db::sql_scan::TokenKind::Keyword
+                        | crate::db::sql_scan::TokenKind::Ident { .. }
+                )
+                && (t.text.eq_ignore_ascii_case("INSERT")
+                    || t.text.eq_ignore_ascii_case("UPDATE")
+                    || t.text.eq_ignore_ascii_case("DELETE")
+                    || t.text.eq_ignore_ascii_case("MERGE"))
+        });
+        if mutates {
+            return false;
+        }
+        // `SELECT ... INTO table` creates a table and is illegal inside a subquery.
+        if starts_with_keyword(&upper, "SELECT") {
+            let mut depth = 0usize;
+            for t in &toks {
+                if t.kind == crate::db::sql_scan::TokenKind::Punct {
+                    if t.text == "(" {
+                        depth += 1;
+                    } else if t.text == ")" {
+                        depth = depth.saturating_sub(1);
+                    }
+                } else if depth == 0 && !t.is_quoted() {
+                    if t.text.eq_ignore_ascii_case("INTO") {
+                        return false;
+                    }
+                    if t.text.eq_ignore_ascii_case("FROM") {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    true
 }
 
 impl OracleConnection {
@@ -543,12 +624,14 @@ impl OracleConnection {
         null_display: &str,
     ) -> Result<Arc<Self>, anyhow::Error> {
         let mut conn = Connection::connect(user, password, connect_string)?;
-        if autocommit {
-            conn.set_autocommit(true);
-        }
+        // Keep ODPI-C autocommit off and commit explicitly in `execute_query`
+        // when `self.autocommit` is true, so `EXPLAIN PLAN` doesn't wipe
+        // `ON COMMIT DELETE ROWS` `PLAN_TABLE$` before `DBMS_XPLAN.DISPLAY`.
+        conn.set_autocommit(false);
         Ok(Arc::new(Self {
             conn,
             null_display: null_display.to_string(),
+            autocommit,
         }))
     }
 
@@ -618,6 +701,11 @@ impl OracleConnection {
         match self.conn.execute(sql, &[]) {
             Ok(stmt) => {
                 let affected = stmt.row_count().unwrap_or(0);
+                if self.autocommit {
+                    if let Err(e) = self.conn.commit() {
+                        return QueryRow::error(clean_error(&e), elapsed(), 0, max_rows);
+                    }
+                }
                 let mut row = QueryRow::notice(
                     &format!("Statement executed. Rows affected: {}", affected),
                     elapsed(),
@@ -722,10 +810,11 @@ impl OracleConnection {
             }
         }
 
-        if result_rows.is_empty() {
-            if let Some(e) = fetch_error {
-                return Err(e);
-            }
+        // Never silently discard a mid-stream fetch error or user cancellation
+        // (ORA-01013): returning partial rows without an error would look like
+        // a complete result set.
+        if let Some(e) = fetch_error {
+            return Err(e);
         }
 
         // Drop the look-ahead row, adjusting byte_count to match.
@@ -1730,9 +1819,9 @@ impl OracleConnection {
                    WHERE OWNER = :1 AND TABLE_NAME = :2 \
                    UNION ALL \
                    SELECT 'C', COLUMN_NAME, SUBSTR(COMMENTS, 1, 2000) FROM ALL_COL_COMMENTS \
-                   WHERE OWNER = :1 AND TABLE_NAME = :2 AND COMMENTS IS NOT NULL";
+                   WHERE OWNER = :3 AND TABLE_NAME = :4 AND COMMENTS IS NOT NULL";
         if let Ok(mut stmt) = self.conn.statement(sql).build() {
-            if let Ok(rows) = stmt.query(&[&owner, &table]) {
+            if let Ok(rows) = stmt.query(&[&owner, &table, &owner, &table]) {
                 let mut col_comments: Vec<(String, String)> = Vec::new();
                 for row in rows.flatten() {
                     let kind: String = row.get(0).unwrap_or_default();
@@ -2191,11 +2280,15 @@ impl OracleConnection {
             Ok(data) => QueryRow::from_query(data, elapsed(), 0, max_rows),
             Err(e) => QueryRow::error(clean_error(&e), elapsed(), 0, max_rows),
         };
-        // Best-effort cleanup so PLAN_TABLE doesn't fill up.
+        // Best-effort cleanup so PLAN_TABLE doesn't fill up, then commit if
+        // autocommit is enabled so we don't leave a dangling transaction open.
         let _ = self.conn.execute(
             &format!("DELETE FROM PLAN_TABLE WHERE STATEMENT_ID = '{}'", stmt_id),
             &[],
         );
+        if self.autocommit {
+            let _ = self.conn.commit();
+        }
         result
     }
 
@@ -2381,9 +2474,9 @@ impl OracleConnection {
             SELECT OWNER, TABLE_OWNER, TABLE_NAME, NVL(DB_LINK, '') \
             FROM ALL_SYNONYMS \
             WHERE SYNONYM_NAME = :1 AND OWNER IN (:2, 'PUBLIC') \
-            ORDER BY CASE WHEN OWNER = :2 THEN 0 ELSE 1 END";
+            ORDER BY CASE WHEN OWNER = :3 THEN 0 ELSE 1 END";
         let mut stmt = self.conn.statement(sql).build().ok()?;
-        let rows = stmt.query(&[&syn_name, &cur_schema]).ok()?;
+        let rows = stmt.query(&[&syn_name, &cur_schema, &cur_schema]).ok()?;
         let row = rows.into_iter().next()?.ok()?;
         Some((
             row.get(0).unwrap_or_default(),
@@ -2734,7 +2827,7 @@ pub(crate) fn oracle_paged_sql(
     if starts_with_keyword(&upper, "WITH") {
         (
             format!(
-                "{} OFFSET {} ROWS FETCH NEXT {} ROWS ONLY",
+                "{}\nOFFSET {} ROWS FETCH NEXT {} ROWS ONLY",
                 inner_sql, page_offset, extra_fetch
             ),
             None,
@@ -2743,7 +2836,7 @@ pub(crate) fn oracle_paged_sql(
         let fetch_limit = page_offset.saturating_add(extra_fetch);
         (
             format!(
-                "SELECT * FROM (SELECT a.*, ROWNUM AS FROG_RN__ FROM ({}) a WHERE ROWNUM <= {}) WHERE FROG_RN__ > {}",
+                "SELECT * FROM (SELECT a.*, ROWNUM AS FROG_RN__ FROM ({}\n) a WHERE ROWNUM <= {}) WHERE FROG_RN__ > {}",
                 inner_sql, fetch_limit, page_offset
             ),
             Some("FROG_RN__"),
@@ -2944,6 +3037,32 @@ mod tests {
         ));
         assert!(is_paginatable_query_for(DbType::Postgres, "SELECT\n1"));
         assert!(!is_query_sql_for(DbType::Postgres, "TABLESPACE foo"));
+        assert!(!is_query_sql_for(
+            DbType::Postgres,
+            r#"UPDATE t SET "returning" = 1"#
+        ));
+        assert!(!is_paginatable_query_for(
+            DbType::Postgres,
+            "SELECT * FROM emp FOR UPDATE"
+        ));
+        assert!(!is_paginatable_query_for(
+            DbType::Oracle,
+            "SELECT * FROM emp FOR UPDATE"
+        ));
+        assert!(!is_paginatable_query_for(
+            DbType::Postgres,
+            "WITH d AS (DELETE FROM emp RETURNING *) SELECT * FROM d"
+        ));
+        assert!(!is_paginatable_query_for(
+            DbType::Postgres,
+            "SELECT * INTO backup_emp FROM emp"
+        ));
         assert_eq!(clean_command_word("-- tx end\n  COMMIT ; "), "COMMIT");
+
+        // Trailing `--` comment must not comment out the pagination wrapper.
+        let (sel, _) = oracle_paged_sql("SELECT * FROM emp -- active", 0, 10);
+        assert!(sel.contains("-- active\n) a"));
+        let (cte, _) = oracle_paged_sql("WITH t AS (SELECT 1 FROM dual) SELECT * FROM t -- note", 0, 10);
+        assert!(cte.contains("-- note\nOFFSET 0 ROWS FETCH NEXT 11 ROWS ONLY"));
     }
 }

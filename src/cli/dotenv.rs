@@ -3,6 +3,9 @@ use std::path::{Path, PathBuf};
 
 /// Keys frog reads from the environment; these are also picked up from a
 /// `.env` file in the current working directory.
+/// Security: `FROG_CLIPBOARD_CMD` (shell command execution) and `FROG_CONFIG`
+/// (config file redirection) are intentionally excluded so an untrusted
+/// `./.env` in a shared directory cannot trigger arbitrary command execution.
 const ENV_KEYS: &[&str] = &[
     "ORACLE_CONNECT",
     "ORACLE_HOST",
@@ -10,12 +13,10 @@ const ENV_KEYS: &[&str] = &[
     "ORACLE_SERVICE",
     "ORACLE_USER",
     "ORACLE_PASSWORD",
-    "FROG_CONFIG",
     "FROG_MAX_ROWS",
     "FROG_NO_AUTOCOMMIT",
     "FROG_SESSION_REFRESH_SECS",
     "FROG_SESSION_REFRESH",
-    "FROG_CLIPBOARD_CMD",
     "FROG_CONNECTION",
     "FROG_DB_TYPE",
     "PGHOST",
@@ -38,24 +39,25 @@ pub struct DotEnvInfo {
     pub overridden: Vec<String>,
 }
 
+fn strip_inline_comment(value: &str) -> &str {
+    // Find a '#' preceded by whitespace (or at start) outside quotes.
+    // parse_dotenv only calls this for unquoted values, so a simple scan
+    // is enough: values with quotes were already handled above.
+    let mut prev_is_space = true;
+    for (i, c) in value.char_indices() {
+        if c == '#' && prev_is_space {
+            return value[..i].trim_end();
+        }
+        prev_is_space = c.is_whitespace();
+    }
+    value
+}
+
 /// Parse `.env`-style contents: `KEY=VALUE` lines, `#` comments, optional
 /// `export` prefix and matching single/double quotes around values.
 /// Unquoted inline ` # comment` suffixes are stripped; quoted values keep
 /// their content verbatim.
 fn parse_dotenv(contents: &str) -> Vec<(String, String)> {
-    fn strip_inline_comment(value: &str) -> &str {
-        // Find a '#' preceded by whitespace (or at start) outside quotes.
-        // parse_dotenv only calls this for unquoted values, so a simple scan
-        // is enough: values with quotes were already handled above.
-        let mut prev_is_space = true;
-        for (i, c) in value.char_indices() {
-            if c == '#' && prev_is_space {
-                return value[..i].trim_end();
-            }
-            prev_is_space = c.is_whitespace();
-        }
-        value
-    }
     let mut out = Vec::new();
     for line in contents.lines() {
         let line = line.trim();
@@ -74,18 +76,27 @@ fn parse_dotenv(contents: &str) -> Vec<(String, String)> {
         if key.is_empty() {
             continue;
         }
-        let value = value.trim();
-        let value = if value.len() >= 2
-            && ((value.starts_with('"') && value.ends_with('"') && value.len() > 1)
-                || (value.starts_with('\'') && value.ends_with('\'') && value.len() > 1))
-        {
-            &value[1..value.len() - 1]
-        } else {
-            strip_inline_comment(value)
-        };
+        let value = unquote_dotenv_value(value.trim());
         out.push((key.to_string(), value.to_string()));
     }
     out
+}
+
+fn unquote_dotenv_value(value: &str) -> &str {
+    for q in ['"', '\''] {
+        if let Some(rest) = value.strip_prefix(q) {
+            // Find the closing quote whose trailing text is empty or a `#` comment.
+            for (idx, ch) in rest.char_indices().rev() {
+                if ch == q {
+                    let tail = rest[idx + 1..].trim_start();
+                    if tail.is_empty() || tail.starts_with('#') {
+                        return &rest[..idx];
+                    }
+                }
+            }
+        }
+    }
+    strip_inline_comment(value)
 }
 
 /// Load `<cwd>/.env` (if any) WITHOUT touching the process environment.
@@ -102,10 +113,11 @@ pub fn load_dotenv() -> Option<(DotEnvInfo, HashMap<String, String>)> {
 }
 
 fn load_from(path: &Path) -> Option<(DotEnvInfo, HashMap<String, String>)> {
-    // Cap the file size: a multi-GB `.env` (or device node) must not blow up startup.
+    // Cap the file size and require a regular file: a multi-GB `.env` or
+    // FIFO/device node must not hang or blow up startup.
     const MAX_DOTENV_BYTES: u64 = 1024 * 1024;
     let meta = std::fs::metadata(path).ok()?;
-    if meta.len() > MAX_DOTENV_BYTES {
+    if !meta.is_file() || meta.len() > MAX_DOTENV_BYTES {
         return None;
     }
     let contents = std::fs::read_to_string(path).ok()?;
@@ -137,6 +149,23 @@ fn load_from(path: &Path) -> Option<(DotEnvInfo, HashMap<String, String>)> {
             info.applied.push(key.clone());
         }
         map.insert(key, value);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let has_secret = map.contains_key("ORACLE_PASSWORD")
+            || map.contains_key("PGPASSWORD")
+            || map.contains_key("ORACLE_CONNECT")
+            || map.contains_key("DATABASE_URL");
+        let mode = meta.permissions().mode() & 0o777;
+        if has_secret && (mode & 0o077) != 0 {
+            eprintln!(
+                "frog: warning: '{}' has loose permissions ({:04o}) and contains credentials; run `chmod 600 {}`",
+                path.display(),
+                mode,
+                path.display()
+            );
+        }
     }
     Some((info, map))
 }
@@ -198,7 +227,20 @@ mod tests {
     }
 
     #[test]
-    fn allows_frog_clipboard_cmd_in_dotenv() {
-        assert!(ENV_KEYS.contains(&"FROG_CLIPBOARD_CMD"));
+    fn blocks_exec_and_config_keys_in_dotenv() {
+        assert!(!ENV_KEYS.contains(&"FROG_CLIPBOARD_CMD"));
+        assert!(!ENV_KEYS.contains(&"FROG_CONFIG"));
+    }
+
+    #[test]
+    fn parses_quoted_values_with_inline_comments() {
+        let vars = parse_dotenv("PGPASSWORD=\"my#pass\" # prod\nORACLE_USER='scott' # user\n");
+        assert_eq!(
+            vars,
+            vec![
+                ("PGPASSWORD".into(), "my#pass".into()),
+                ("ORACLE_USER".into(), "scott".into()),
+            ]
+        );
     }
 }

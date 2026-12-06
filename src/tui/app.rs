@@ -914,20 +914,12 @@ impl App {
         // lone `\r` still breaks the line instead of joining two lines.
         let normalized = normalize_paste(text);
         if self.command_mode {
-            self.command_input
-                .extend(
-                    normalized
-                        .chars()
-                        .filter(|c| !c.is_control())
-                        .flat_map(|c| {
-                            if c == '\n' {
-                                // Single-line bar: join lines with a space.
-                                vec![' ']
-                            } else {
-                                vec![c]
-                            }
-                        }),
-                );
+            self.command_input.extend(
+                normalized
+                    .chars()
+                    .map(|c| if c == '\n' { ' ' } else { c })
+                    .filter(|c| !c.is_control()),
+            );
             return;
         }
         let session = self.session_manager.active_session_mut();
@@ -944,24 +936,17 @@ impl App {
                 }
                 session.conn_dialog.insert_char(c);
             }
-        } else {
-            // A paste always lands in the editor: move focus there so the
-            // caret is visible and following keystrokes aren't dropped by a
-            // read-only pane (e.g. pasting while the results table has focus).
+        } else if session.mode == SessionMode::Query {
+            // A paste in Query mode always lands in the editor: move focus
+            // there so the caret is visible and following keystrokes aren't
+            // dropped by a read-only pane (e.g. pasting while the results
+            // table has focus). Ignore paste in non-Query modes (Help,
+            // History, Explorer, F2, F4, F6) so it never silently mutates
+            // the hidden SQL buffer.
             self.active_window = ActiveWindow::Editor;
             // Pasting replaces the drag-selection, like a GUI editor.
             session.delete_selection();
-            for c in normalized.chars() {
-                if c == '\n' {
-                    session.editor.newline();
-                } else if c == '\t' {
-                    for _ in 0..4 {
-                        session.editor.insert_char(' ');
-                    }
-                } else {
-                    session.editor.insert_char(c);
-                }
-            }
+            session.editor.insert_str(&normalized);
         }
     }
 
@@ -1797,10 +1782,12 @@ impl App {
                 session.editor_selection = None;
             }
             (SearchTarget::Results, SearchMatch::TableCell { row, col }) => {
-                // Clamp to loaded data: rows/cols may have shrunk (or the
-                // view transposed) since matches were computed; the render
-                // loop re-clamps each frame, this avoids a 1-frame jump.
-                let (n_rows, n_cols) = match session.results.last() {
+                // Clamp to displayed data (honoring transpose/diff_only):
+                // rows/cols may have shrunk since matches were computed; the
+                // render loop re-clamps each frame, this avoids a 1-frame jump.
+                let (n_rows, n_cols) = match session
+                    .displayed_results(self.transpose_results, self.differences_only)
+                {
                     Some(qr) => (qr.rows.len(), qr.columns.len()),
                     None => (0, 0),
                 };
@@ -2522,7 +2509,7 @@ impl App {
             MouseEventKind::Drag(crossterm::event::MouseButton::Left) => {
                 if self.is_resizing {
                     let (w, _) = crossterm::terminal::size().unwrap_or((80, 24));
-                    let width = w as usize;
+                    let width = (w as usize).max(1);
                     let col = mouse.column as usize;
                     let pct = ((width.saturating_sub(col)) * 100) / width;
                     self.sidebar_split_pct = (pct as u16).clamp(10, 70);
@@ -3424,8 +3411,7 @@ impl App {
                     }
                     (KeyModifiers::CONTROL, KeyCode::Char('u')) => {
                         session.editor_selection = None;
-                        session.editor.lines[session.editor.cursor_row].clear();
-                        session.editor.cursor_col = 0;
+                        session.editor.clear_line();
                     }
                     (KeyModifiers::CONTROL, KeyCode::Char('d')) => session.editor.delete(),
                     (m, KeyCode::Char(c)) if m.is_empty() || m == KeyModifiers::SHIFT => {
@@ -5717,11 +5703,17 @@ impl App {
                 match self.maximized_box {
                     Some(MaximizedBox::Editor) => {
                         self.editor_area = chunks[1];
+                        self.results_area = Rect::default();
+                        self.sidebar_area = Rect::default();
                     }
                     Some(MaximizedBox::Results) => {
+                        self.editor_area = Rect::default();
                         self.results_area = chunks[1];
+                        self.sidebar_area = Rect::default();
                     }
                     Some(MaximizedBox::Sidebar) => {
+                        self.editor_area = Rect::default();
+                        self.results_area = Rect::default();
                         self.sidebar_area = chunks[1];
                     }
                     None => {
@@ -6325,6 +6317,7 @@ mod tests {
                 database: String::new(),
                 user: String::new(),
                 password: None,
+                sslmode: None,
             },
             ui: UiConfig::default(),
             max_rows: 10000,
@@ -7151,6 +7144,7 @@ mod tests {
                 password: None,
                 db_type: Some(crate::db::DbType::Oracle),
                 database: None,
+                sslmode: None,
             },
             ConnectionEntry {
                 name: "pg-dev".into(),
@@ -7161,6 +7155,7 @@ mod tests {
                 password: None,
                 db_type: Some(crate::db::DbType::Postgres),
                 database: Some("myapp".into()),
+                sslmode: None,
             },
         ];
         app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('o')));
@@ -7255,5 +7250,23 @@ mod tests {
             }
         }
         assert!(rendered.contains("SELECT 60"), "rendered:\n{rendered}");
+    }
+
+    #[test]
+    fn paste_in_command_mode_joins_newlines_and_non_query_mode_ignores_paste() {
+        let mut app = test_app();
+        app.show_startup_help = false;
+        app.command_mode = true;
+        app.paste_text("w\nfoo.sql");
+        assert_eq!(app.command_input, "w foo.sql");
+        app.command_mode = false;
+
+        // In Help mode, pasting must not mutate the hidden SQL editor.
+        app.session_manager.active_session_mut().editor.set_text("SELECT 1");
+        app.session_manager.active_session_mut().editor.dirty = false;
+        app.session_manager.active_session_mut().mode = SessionMode::Help;
+        app.paste_text("DROP TABLE emp;");
+        assert_eq!(app.session_manager.active_session().editor.text(), "SELECT 1");
+        assert!(!app.session_manager.active_session().editor.dirty);
     }
 }

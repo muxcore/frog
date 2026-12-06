@@ -2,6 +2,61 @@
 
 All notable changes to frog are documented here.
 
+## [0.17.0] - 2026-12-06
+
+### Security
+- Untrusted `./.env` can no longer supply `FROG_CLIPBOARD_CMD` (shell-command
+  execution) or `FROG_CONFIG` (config-file redirection). Clipboard helper
+  precedence is now real-env `FROG_CLIPBOARD_CMD` > `config.yml`
+  `defaults.clipboard_command`.
+- Connect-descriptor isolation: when the backend differs from the descriptor,
+  its endpoint, user, password and `sslmode` are dropped so credentials never
+  leak across backends. `PGPASSWORD` no longer falls back to `ORACLE_PASSWORD`
+  and vice versa.
+- `Debug` output for `ConnectionEntry` / `ConnectionParams` redacts passwords
+  (`[REDACTED]`).
+- `.env` with credentials and loose permissions warns (`chmod 600` hint);
+  non-regular `.env` files (FIFO/device) are ignored; quoted values may carry
+  trailing `#` comments.
+
+### Fixed
+- Postgres TLS fails closed: unknown `PGSSLMODE` is an error instead of silent
+  plaintext; `?sslmode=` in `DATABASE_URL` / `-d` URLs is honored (was silently
+  ignored); the TLS attempt uses `SslMode::Require` so a `N` to `SSLRequest`
+  can't silently downgrade `require`/`verify-*` (MITM); `verify-full` checks CA
+  chain + hostname, `verify-ca` checks chain only, `require`/`prefer`/`allow`
+  encrypt without rejecting self-signed certs (libpq semantics). Per-connection
+  `sslmode:` in `config.yml` supported.
+- Oracle autocommit moved off ODPI-C onto the wrapper: `EXPLAIN PLAN` +
+  `DBMS_XPLAN.DISPLAY` no longer wipes its own `ON COMMIT DELETE ROWS`
+  `PLAN_TABLE$`; DML commits explicitly, explain cleans up then commits, and
+  mid-stream fetch errors / `ORA-01013` cancellations are never returned as
+  partial rows. Fixed `ALL_COL_COMMENTS` (`:3`/`:4`) and synonym (`:3`) bind
+  counts.
+- Pagination safety: `FOR UPDATE` / `FOR SHARE` / `FOR NO KEY UPDATE` /
+  `FOR KEY SHARE`, data-modifying CTEs (`WITH d AS (DELETE … RETURNING *)`),
+  and `SELECT … INTO` are never wrapped in a paging subquery; `RETURNING`
+  detection ignores quoted identifiers.
+- Statement splitter: standalone `BEGIN` / `BEGIN TRANSACTION|WORK|…` is a
+  Postgres transaction start (3 statements, not one PL/SQL block);
+  comment-led PL/SQL (`-- header` before `BEGIN…END;`) stays one statement;
+  head detection strips leading comments. `WITH RECURSIVE` CTE names complete.
+- Editor/TUI: mid-char cursor floors to char boundaries (no panic on `é`);
+  `set_text` normalizes `CRLF`/`CR`; new single-undo `insert_str` (tab→spaces,
+  controls dropped) and `Ctrl+U` `clear_line`; paste in Help/History/F2/F4/F6/F12
+  no longer mutates the hidden SQL buffer; search clamp honors
+  transpose/`diff_only`; mouse-resize guards terminal width `0`; maximized pane
+  zeroes hidden areas.
+- Script includes: non-regular files rejected, 2 MB cap enforced pre-read, and
+  a 5000-statement expansion cap stops diamond `@`/`@@` fan-out OOM. History
+  compaction uses `O_EXCL` + `0600` unique temps (no symlink clobber, never
+  world-readable); reverse-diagonal drag selections normalize columns.
+- DDL target extraction no longer panics on unterminated multibyte block
+  comments (`/* 你好`, `/*+ 日本語`).
+- `--max-rows` precedence is CLI > real env > `.env` > `config.yml defaults` >
+  built-in `1000` (invalid values warn); `--no-autocommit` / `autocommit:`
+  default honored from config.
+
 ## [0.16.0] - 2026-12-06
 
 ### Changed

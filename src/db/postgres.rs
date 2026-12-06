@@ -17,13 +17,14 @@ pub struct PgConnection {
     autocommit: bool,
     in_tx: AtomicBool,
     use_tls: bool,
+    sslmode: String,
 }
 
 /// Postgres SSL mode, mirroring libpq `sslmode` (`PGSSLMODE`).
 /// `FROG_SSLMODE` is accepted as an alias. Default `disable` preserves
 /// frog's historical plaintext behavior; `require`/`verify-ca`/`verify-full`
 /// connect over TLS, `prefer`/`allow` try TLS first and fall back to NoTls.
-pub(crate) fn pg_sslmode() -> String {
+pub(crate) fn pg_sslmode() -> anyhow::Result<String> {
     // Real env first, then `./.env` fallback (Config::parse already applies
     // per-setting precedence for connection fields, but PgConnection reads
     // the mode directly, so honor `.env` here too instead of silently
@@ -43,7 +44,12 @@ pub(crate) fn pg_sslmode() -> String {
             })
             .unwrap_or_else(|| "disable".into()),
     };
-    // Reject typos loudly: an unknown mode used to silently become plaintext.
+    validate_pg_sslmode(&mode)
+}
+
+fn validate_pg_sslmode(mode: &str) -> anyhow::Result<String> {
+    // Fail closed on typos: an unknown mode must never silently downgrade
+    // to plaintext.
     const KNOWN: &[&str] = &[
         "disable",
         "prefer",
@@ -52,15 +58,14 @@ pub(crate) fn pg_sslmode() -> String {
         "verify-ca",
         "verify-full",
     ];
-    if !KNOWN.contains(&mode.as_str()) {
-        eprintln!(
-            "frog: warning: unknown PGSSLMODE '{}' — using 'disable'. Expected one of: {}",
+    if !KNOWN.contains(&mode) {
+        anyhow::bail!(
+            "unknown PGSSLMODE '{}' — refusing to fall back to plaintext. Expected one of: {}",
             mode,
             KNOWN.join(", ")
         );
-        return "disable".into();
     }
-    mode
+    Ok(mode.to_string())
 }
 
 fn sslmode_wants_tls(mode: &str) -> bool {
@@ -161,10 +166,24 @@ fn tls_probe_record(endpoint: &str, ok: bool) {
     }
 }
 
-/// Build a TLS connector with a hint that names the missing system libs when
-/// that is the cause, so `PGSSLMODE=require` failures are actionable.
-fn make_tls_connector() -> anyhow::Result<postgres_native_tls::MakeTlsConnector> {
-    match native_tls::TlsConnector::new() {
+/// Build a TLS connector matching libpq `sslmode` verification semantics:
+/// - `verify-full`: verify CA chain AND server hostname.
+/// - `verify-ca`: verify CA chain, skip hostname verification.
+/// - `require` / `prefer` / `allow`: encrypt wire traffic without rejecting
+///   self-signed/internal CA certificates (matching libpq `sslmode=require`).
+fn make_tls_connector(mode: &str) -> anyhow::Result<postgres_native_tls::MakeTlsConnector> {
+    let mut builder = native_tls::TlsConnector::builder();
+    match mode {
+        "verify-full" => {}
+        "verify-ca" => {
+            builder.danger_accept_invalid_hostnames(true);
+        }
+        _ => {
+            builder.danger_accept_invalid_certs(true);
+            builder.danger_accept_invalid_hostnames(true);
+        }
+    }
+    match builder.build() {
         Ok(inner) => Ok(postgres_native_tls::MakeTlsConnector::new(inner)),
         Err(e) => Err(anyhow::anyhow!(
             "TLS not supported on this system (libssl/libcrypto missing or unusable: {}). \
@@ -234,7 +253,25 @@ pub(crate) fn classify_pg_tx_action(sql: &str) -> PgTxAction {
             }
         }
         "SAVEPOINT" | "RELEASE" => PgTxAction::None,
-        "VACUUM" | "CLUSTER" | "DISCARD" | "SHOW" | "EXPLAIN" | "DESCRIBE" | "VALUES" | "SET"
+        "EXPLAIN" => {
+            if has_kw("ANALYZE")
+                && (has_kw("INSERT")
+                    || has_kw("UPDATE")
+                    || has_kw("DELETE")
+                    || has_kw("MERGE")
+                    || has_kw("CREATE")
+                    || has_kw("ALTER")
+                    || has_kw("DROP")
+                    || has_kw("TRUNCATE")
+                    || has_kw("CALL")
+                    || has_kw("DO"))
+            {
+                PgTxAction::ImplicitBegin
+            } else {
+                PgTxAction::None
+            }
+        }
+        "VACUUM" | "CLUSTER" | "DISCARD" | "SHOW" | "DESCRIBE" | "VALUES" | "SET"
         | "RESET" | "LISTEN" | "UNLISTEN" | "NOTIFY" | "ANALYZE" | "CHECKPOINT" | "LOAD" => {
             PgTxAction::None
         }
@@ -443,6 +480,29 @@ impl PgConnection {
         autocommit: bool,
         null_display: &str,
     ) -> Result<Arc<Self>, anyhow::Error> {
+        Self::connect_with_options(
+            host,
+            port,
+            database,
+            user,
+            password,
+            autocommit,
+            null_display,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_with_options(
+        host: &str,
+        port: u16,
+        database: &str,
+        user: &str,
+        password: &str,
+        autocommit: bool,
+        null_display: &str,
+        sslmode_override: Option<&str>,
+    ) -> Result<Arc<Self>, anyhow::Error> {
         let mut cfg = postgres::Config::new();
         cfg.host(host);
         cfg.port(port);
@@ -459,7 +519,10 @@ impl PgConnection {
         cfg.keepalives(true);
         cfg.keepalives_idle(std::time::Duration::from_secs(30));
         cfg.keepalives_interval(std::time::Duration::from_secs(10));
-        let mode = pg_sslmode();
+        let mode = match sslmode_override.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(m) => validate_pg_sslmode(&m.to_ascii_lowercase())?,
+            None => pg_sslmode()?,
+        };
         let wants_tls = sslmode_wants_tls(&mode);
         let endpoint = format!("{}:{}", host, port);
         // `prefer`/`allow` with a previously failed TLS probe skip the TLS
@@ -468,6 +531,7 @@ impl PgConnection {
         let skip_tls_probe =
             sslmode_fallback_allowed(&mode) && tls_probe_cached(&endpoint) == Some(false);
         let (client, use_tls) = if !wants_tls || skip_tls_probe {
+            cfg.ssl_mode(postgres::config::SslMode::Disable);
             let client = cfg.connect(postgres::NoTls).map_err(|e| {
                 anyhow::anyhow!(
                     "{}",
@@ -476,13 +540,19 @@ impl PgConnection {
             })?;
             (client, false)
         } else {
-            match cfg.connect(make_tls_connector()?) {
+            // Always require TLS on the TLS attempt: `postgres::Config`
+            // defaults to `SslMode::Prefer`, which would otherwise silently
+            // downgrade to plaintext if the server (or a MITM) replies 'N'
+            // to SSLRequest — even when `PGSSLMODE=require`/`verify-full`.
+            cfg.ssl_mode(postgres::config::SslMode::Require);
+            match cfg.connect(make_tls_connector(&mode)?) {
                 Ok(client) => {
                     tls_probe_record(&endpoint, true);
                     (client, true)
                 }
                 Err(e) if sslmode_fallback_allowed(&mode) && is_tls_fallback_retryable(&e.to_string()) => {
                     tls_probe_record(&endpoint, false);
+                    cfg.ssl_mode(postgres::config::SslMode::Disable);
                     let client = cfg.connect(postgres::NoTls).map_err(|e2| {
                         anyhow::anyhow!(
                             "{}\n(TLS attempt also failed: {})",
@@ -508,6 +578,7 @@ impl PgConnection {
             autocommit,
             in_tx: AtomicBool::new(false),
             use_tls,
+            sslmode: mode,
         }))
     }
 
@@ -562,7 +633,19 @@ impl PgConnection {
                     QueryRow::from_query(data, elapsed(), 0, max_rows)
                 }
             }
-            Err(e) => QueryRow::error(clean_error_msg(&e.to_string()), elapsed(), 0, max_rows),
+            Err(e) => {
+                // On Postgres, a failed COMMIT (e.g. deferred constraint
+                // violation) or ROLLBACK terminates the transaction on the
+                // server. Clear `in_tx` so the next DML in `-n` mode still
+                // issues an implicit BEGIN instead of autocommitting.
+                if matches!(
+                    tx_action,
+                    PgTxAction::ExplicitCommit { .. } | PgTxAction::ExplicitRollback { .. }
+                ) {
+                    self.in_tx.store(false, Ordering::SeqCst);
+                }
+                QueryRow::error(clean_error_msg(&e.to_string()), elapsed(), 0, max_rows)
+            }
         }
     }
 
@@ -584,7 +667,7 @@ impl PgConnection {
         let start = std::time::Instant::now();
         let inner_sql = sql.trim().trim_end_matches(';').trim();
         let paged_sql = format!(
-            "SELECT * FROM ({}) AS _frog_sub LIMIT {} OFFSET {}",
+            "SELECT * FROM ({}\n) AS _frog_sub LIMIT {} OFFSET {}",
             inner_sql,
             page_size + 1,
             page_offset
@@ -612,7 +695,7 @@ impl PgConnection {
             .map_err(|e| anyhow::anyhow!("connection locked: {}", e))?;
         let stmt = client
             .prepare(
-                "SELECT LEFT(COALESCE(query, ''), 2000), octet_length(COALESCE(query, '')) \
+                "SELECT LEFT(COALESCE(query, ''), 2000), octet_length(COALESCE(query, ''))::bigint \
                  FROM pg_stat_activity WHERE pid = $1",
             )
             .map_err(|e| anyhow::anyhow!("{}", e))?;
@@ -622,7 +705,10 @@ impl PgConnection {
         match rows.into_iter().next() {
             Some(row) => {
                 let q: String = row.try_get(0).unwrap_or_default();
-                let total: i64 = row.try_get(1).unwrap_or(0);
+                let total: i64 = row
+                    .try_get::<_, i64>(1)
+                    .or_else(|_| row.try_get::<_, i32>(1).map(i64::from))
+                    .unwrap_or(0);
                 if q.trim().is_empty() {
                     Err(anyhow::anyhow!(
                         "backend {} has no current query (idle)",
@@ -1185,7 +1271,7 @@ impl PgConnection {
                 // length so a huge plpgsql body doesn't cross the wire.
                 let stmt = client
                     .prepare(
-                        "SELECT LEFT(d.def, 2000), octet_length(d.def) FROM \
+                        "SELECT LEFT(d.def, 2000), octet_length(d.def)::bigint FROM \
                          (SELECT pg_get_functiondef(p.oid) AS def FROM pg_proc p \
                           JOIN pg_namespace n ON n.oid = p.pronamespace \
                           WHERE n.nspname = $1 AND p.proname = $2 \
@@ -1199,7 +1285,10 @@ impl PgConnection {
                     .into_iter()
                     .filter_map(|r| {
                         let prefix: String = r.try_get(0).unwrap_or_default();
-                        let total: i64 = r.try_get(1).unwrap_or(0);
+                        let total: i64 = r
+                            .try_get::<_, i64>(1)
+                            .or_else(|_| r.try_get::<_, i32>(1).map(i64::from))
+                            .unwrap_or(0);
                         if prefix.trim().is_empty() {
                             return None;
                         }
@@ -1973,7 +2062,7 @@ impl DbConnection for PgConnection {
     }
     fn cancel_query(&self) -> anyhow::Result<()> {
         if self.use_tls {
-            let connector = make_tls_connector()?;
+            let connector = make_tls_connector(&self.sslmode)?;
             self.cancel_token
                 .cancel_query(connector)
                 .map_err(|e| anyhow::anyhow!("{}", e))
@@ -2223,5 +2312,25 @@ mod tests {
             classify_pg_tx_action("ROLLBACK"),
             PgTxAction::ExplicitRollback { chain: false }
         );
+        assert_eq!(
+            classify_pg_tx_action("EXPLAIN ANALYZE SELECT * FROM emp"),
+            PgTxAction::None
+        );
+        assert_eq!(
+            classify_pg_tx_action("EXPLAIN ANALYZE DELETE FROM emp"),
+            PgTxAction::ImplicitBegin
+        );
+    }
+
+    #[test]
+    fn pg_sslmode_validation_fails_closed_on_typos() {
+        assert_eq!(validate_pg_sslmode("require").unwrap(), "require");
+        assert_eq!(validate_pg_sslmode("verify-full").unwrap(), "verify-full");
+        assert_eq!(validate_pg_sslmode("disable").unwrap(), "disable");
+        assert!(validate_pg_sslmode("requrie").is_err());
+        assert!(validate_pg_sslmode("verify_full").is_err());
+        assert!(make_tls_connector("require").is_ok());
+        assert!(make_tls_connector("verify-ca").is_ok());
+        assert!(make_tls_connector("verify-full").is_ok());
     }
 }

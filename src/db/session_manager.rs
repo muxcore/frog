@@ -173,23 +173,32 @@ fn maybe_compact_history_file(path: &Path) {
     for stmt in &entries[keep_from..] {
         compacted.push_str(&format!("-- frog@{};\n{};\n", ts, escape_history_sql(stmt)));
     }
-    // Atomic replace: unique temp in the same dir + fsync + rename, so a
-    // crash never leaves a truncated history file and concurrent appends
-    // (O_APPEND) are not lost between read and replace.
-    let tmp = path.with_extension(format!("frog-hist-tmp-{}", std::process::id()));
+    // Atomic replace: unique temp in the same dir + O_EXCL + 0600 + fsync + rename,
+    // so a crash never leaves a truncated history file, no symlink is clobbered,
+    // and the file is never world-readable.
+    static HIST_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = HIST_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let tmp = path.with_extension(format!(
+        "frog-hist-tmp-{}-{}-{}",
+        std::process::id(),
+        nanos,
+        seq
+    ));
     let write_ok = (|| -> std::io::Result<()> {
         use std::io::Write;
         ensure_history_parent(&tmp);
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
+        let mut f = opts.open(&tmp)?;
         f.write_all(compacted.as_bytes())?;
         f.sync_all()?;
         Ok(())
@@ -256,8 +265,18 @@ pub fn parse_file_directive(stmt: &str) -> Option<String> {
 /// Load a .sql file and return its split statements.
 /// Returns an error string on read failure, with a hint for missing files.
 pub fn load_script_file(path: &Path) -> Result<Vec<String>, String> {
-    let content = match std::fs::read_to_string(path) {
-        Ok(c) => c,
+    match std::fs::metadata(path) {
+        Ok(meta) if !meta.is_file() => {
+            return Err(format!("Cannot include '{}': not a regular file", path.display()));
+        }
+        Ok(meta) if meta.len() > SessionManager::MAX_EDITOR_FILE_BYTES => {
+            return Err(format!(
+                "Cannot include '{}': file is too large ({} bytes, limit {} bytes)",
+                path.display(),
+                meta.len(),
+                SessionManager::MAX_EDITOR_FILE_BYTES
+            ));
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // Helpful hint: @ resolves from CWD, @@ resolves relative to the
             // including file's directory.
@@ -270,12 +289,19 @@ pub fn load_script_file(path: &Path) -> Result<Vec<String>, String> {
             ));
         }
         Err(e) => return Err(format!("Failed to read file '{}': {}", path.display(), e)),
-    };
+        Ok(_) => {}
+    }
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read file '{}': {}", path.display(), e))?;
     Ok(SqlEditor::statements_with_ranges(&content)
         .into_iter()
         .map(|(_, _, s)| s)
         .collect())
 }
+
+/// Hard cap on total expanded statements across `@`/`@@` includes so a
+/// diamond include fan-out cannot trigger exponential OOM.
+const MAX_EXPANDED_STATEMENTS: usize = 5000;
 
 /// Recursively expand `@file` and `@@file` directives into their statements.
 /// `@@` is resolved relative to the directory of the including file.
@@ -295,6 +321,12 @@ fn expand_statements(statements: Vec<String>, cwd: &Path) -> Result<Vec<String>,
             ));
         }
         for stmt in stmts {
+            if out.len() >= MAX_EXPANDED_STATEMENTS {
+                return Err(format!(
+                    "Max expanded statement limit ({}) exceeded",
+                    MAX_EXPANDED_STATEMENTS
+                ));
+            }
             match parse_file_directive(&stmt) {
                 Some(raw) => {
                     let is_sibling = raw.starts_with("@@");
@@ -382,9 +414,11 @@ impl TableSelection {
         if self.is_empty() || total_cols == 0 {
             return None;
         }
-        let ((r0, c0), (r1, c1)) = self.ordered();
-        let c1 = c1.min(total_cols - 1);
-        let c0 = c0.min(c1);
+        let ((r0, raw_c0), (r1, raw_c1)) = self.ordered();
+        // Reverse-diagonal drags (bottom-left to top-right) have raw_c0 > raw_c1;
+        // normalize the column span independently of row order.
+        let c0 = raw_c0.min(raw_c1).min(total_cols - 1);
+        let c1 = raw_c0.max(raw_c1).min(total_cols - 1);
         if total_rows == 0 {
             return Some(((None, c0), (None, c1)));
         }
@@ -660,7 +694,10 @@ impl SqlEditor {
     pub fn visual_col(&self, row: usize, col: usize) -> usize {
         use unicode_width::UnicodeWidthStr;
         let line = self.lines.get(row).map(String::as_str).unwrap_or("");
-        let col = col.min(line.len());
+        let mut col = col.min(line.len());
+        while col > 0 && !line.is_char_boundary(col) {
+            col -= 1;
+        }
         UnicodeWidthStr::width(&line[..col])
     }
 
@@ -670,7 +707,8 @@ impl SqlEditor {
 
     pub fn set_text(&mut self, text: &str) {
         self.push_undo();
-        self.lines = text.split('\n').map(|s| s.to_string()).collect();
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        self.lines = normalized.split('\n').map(|s| s.to_string()).collect();
         if self.lines.is_empty() {
             self.lines.push(String::new());
         }
@@ -689,6 +727,45 @@ impl SqlEditor {
         let line = &mut self.lines[self.cursor_row];
         line.insert(self.cursor_col, c);
         self.cursor_col += c.len_utf8();
+    }
+
+    /// Insert a (possibly multi-line) string as a single undoable edit.
+    /// Tabs expand to 4 spaces; other control characters (except `\n`) are dropped.
+    pub fn insert_str(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let has_effect = text
+            .chars()
+            .any(|c| c == '\n' || c == '\t' || !c.is_control());
+        if !has_effect {
+            return;
+        }
+        self.push_undo();
+        self.snap_cursor_to_char_boundary();
+        for c in text.chars() {
+            if c == '\n' {
+                let tail = self.lines[self.cursor_row].split_off(self.cursor_col);
+                self.cursor_row += 1;
+                self.lines.insert(self.cursor_row, tail);
+                self.cursor_col = 0;
+            } else if c == '\t' {
+                self.lines[self.cursor_row].insert_str(self.cursor_col, "    ");
+                self.cursor_col += 4;
+            } else if !c.is_control() {
+                self.lines[self.cursor_row].insert(self.cursor_col, c);
+                self.cursor_col += c.len_utf8();
+            }
+        }
+    }
+
+    /// Clear the entire current line as a single undoable edit (`Ctrl+U`).
+    pub fn clear_line(&mut self) {
+        if !self.lines[self.cursor_row].is_empty() {
+            self.push_undo();
+            self.lines[self.cursor_row].clear();
+        }
+        self.cursor_col = 0;
     }
 
     pub fn backspace(&mut self) {
@@ -1381,7 +1458,7 @@ pub enum ExplorerRow {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ConnectionDialog {
     pub db_type: DbType,
     pub host: String,
@@ -1393,6 +1470,29 @@ pub struct ConnectionDialog {
     pub active_field: usize,
     /// Byte offset of the insertion cursor within the active field.
     pub cursor: usize,
+}
+
+impl std::fmt::Debug for ConnectionDialog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionDialog")
+            .field("db_type", &self.db_type)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("service", &self.service)
+            .field("database", &self.database)
+            .field("user", &self.user)
+            .field(
+                "password",
+                &if self.password.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field("active_field", &self.active_field)
+            .field("cursor", &self.cursor)
+            .finish()
+    }
 }
 
 impl Default for ConnectionDialog {
@@ -1654,6 +1754,7 @@ impl ConnectionDialog {
             database,
             user: self.user.clone(),
             password: Some(self.password.clone()).filter(|p| !p.is_empty()),
+            sslmode: None,
         }
     }
 }
@@ -2335,7 +2436,7 @@ impl SessionManager {
                     &null_display,
                 )
                 .map(|c| c as Arc<dyn DbConnection>),
-                DbType::Postgres => PgConnection::connect_with_autocommit(
+                DbType::Postgres => PgConnection::connect_with_options(
                     &params.host,
                     params.port,
                     &params.database,
@@ -2343,6 +2444,7 @@ impl SessionManager {
                     params.password.as_deref().unwrap_or(""),
                     autocommit,
                     &null_display,
+                    params.sslmode.as_deref(),
                 )
                 .map(|c| c as Arc<dyn DbConnection>),
             };
@@ -2413,11 +2515,18 @@ impl SessionManager {
             self.active_idx -= 1;
         }
 
-        // Release the DB connection for the removed session so the underlying
-        // DB session is closed promptly instead of lingering until app exit.
-        let mut map = self.conn_map.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(conn) = map.remove(&removed_id) {
-            let _ = conn.close();
+        // Release the DB connection for the removed session on a background
+        // thread after dropping `conn_map`, so a stalled query never blocks
+        // the UI thread or other tabs' worker threads.
+        let removed_conn = self
+            .conn_map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&removed_id);
+        if let Some(conn) = removed_conn {
+            std::thread::spawn(move || {
+                let _ = conn.close();
+            });
         }
     }
 
@@ -2568,34 +2677,47 @@ impl SessionManager {
                 .map_err(|e| format!("Cannot save '{}': {}", target.display(), e))?;
         }
         let text = self.sessions[self.active_idx].editor.text();
-        // Atomic write: unique temp file in the same directory + fsync +
-        // rename, so a crash never leaves a half-written SQL file behind.
-        // Write through symlinks (resolve the link, including dangling ones,
-        // so dotfile-managed paths keep their link) and carry the original
-        // mode over (a 0600 SQL file must not become 0644).
+        // Atomic write: unique temp file in the same directory + O_EXCL +
+        // fsync + rename, so a crash never leaves a half-written SQL file
+        // behind and no symlink is clobbered. Write through symlinks (resolve
+        // the link, including dangling ones, so dotfile-managed paths keep
+        // their link) and carry the original mode over at creation time (a
+        // 0600 SQL file must never be briefly 0644).
         // Falls back to a direct write when the temp path can't be created.
         let real_target = Self::resolve_save_target(&target);
+        if let Some(parent) = real_target.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Cannot save '{}': {}", target.display(), e))?;
+        }
+        static SAVE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let tmp = {
+            let seq = SAVE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.subsec_nanos())
                 .unwrap_or(0);
             real_target.with_extension(format!(
-                "frog-tmp-{}-{}",
+                "frog-tmp-{}-{}-{}",
                 std::process::id(),
-                nanos
+                nanos,
+                seq
             ))
         };
         let write_result = (|| -> std::io::Result<()> {
             use std::io::Write;
-            let mut f = std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&tmp)?;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create_new(true).write(true);
             #[cfg(unix)]
-            if let Ok(meta) = std::fs::metadata(&real_target) {
-                let _ = f.set_permissions(meta.permissions());
+            let existing_perms = std::fs::metadata(&real_target).ok().map(|m| m.permissions());
+            #[cfg(unix)]
+            if let Some(ref perms) = existing_perms {
+                use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                opts.mode(perms.mode() & 0o777);
+            }
+            let mut f = opts.open(&tmp)?;
+            #[cfg(unix)]
+            if let Some(perms) = existing_perms {
+                let _ = f.set_permissions(perms);
             }
             f.write_all(text.as_bytes())?;
             f.sync_all()?;
@@ -3052,7 +3174,9 @@ impl SessionManager {
                         .unwrap_or_else(|e| e.into_inner())
                         .insert(id, conn);
                     if let Some(old) = old_conn {
-                        let _ = old.close();
+                        std::thread::spawn(move || {
+                            let _ = old.close();
+                        });
                     }
                     let sess = &mut self.sessions[idx];
                     sess.connecting = false;
@@ -3060,12 +3184,28 @@ impl SessionManager {
                     sess.connect_error = None;
                     sess.name = name;
                     sess.connected_params = Some(connected_params);
-                    // Fresh connection: drop any metadata/explorer/perf state from a previous one.
+                    // Fresh connection: drop any metadata/explorer/perf/F2 state
+                    // from a previous connection and bump sequence tokens so
+                    // in-flight worker replies from the old DB are discarded.
+                    let next_meta_gen = sess.metadata.generation.wrapping_add(1);
                     sess.metadata = MetadataStore::default();
+                    sess.metadata.generation = next_meta_gen;
                     sess.metadata.set_dialect(dialect);
+                    sess.job_seq = sess.job_seq.wrapping_add(1);
+                    sess.ddl_req_seq = sess.ddl_req_seq.wrapping_add(1);
+                    sess.perf_latest_seq
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    sess.session_list_req = sess.session_list_req.wrapping_add(1);
+                    sess.sql_req = sess.sql_req.wrapping_add(1);
+                    sess.plan_req = sess.plan_req.wrapping_add(1);
+                    sess.last_sql = None;
                     sess.completion = None;
                     sess.explorer_loaded = false;
                     sess.explorer_schemas.clear();
+                    sess.explorer_struct_pending = 0;
+                    sess.session_list_cache.clear();
+                    sess.plan_sql_text = None;
+                    sess.plan_result = None;
                     sess.ddl_object = None;
                     sess.ddl_error = None;
                     sess.ddl_loading = false;
@@ -3997,10 +4137,7 @@ impl SessionManager {
     fn fire_due_sql(&mut self) {
         let due = {
             let sess = &self.sessions[self.active_idx];
-            match sess.sql_debounce_until {
-                Some(t) if t <= std::time::Instant::now() => true,
-                _ => false,
-            }
+            matches!(sess.sql_debounce_until, Some(t) if t <= std::time::Instant::now())
         };
         if !due {
             return;
@@ -7359,5 +7496,54 @@ mod tests {
         sm.sessions[0].sql_loading = false;
         sm.fire_due_sql();
         assert!(sm.sessions[0].sql_debounce_until.is_none());
+    }
+
+    #[test]
+    fn table_selection_clamp_preserves_reverse_diagonal_columns() {
+        let sel = TableSelection {
+            anchor_row: Some(5),
+            anchor_col: 1,
+            cursor_row: Some(1),
+            cursor_col: 4,
+        };
+        let clamped = sel.clamp(10, 6).unwrap();
+        assert_eq!(clamped, ((Some(1), 1), (Some(5), 4)));
+    }
+
+    #[test]
+    fn editor_visual_col_set_text_insert_str_and_clear_line() {
+        let mut ed = SqlEditor::new();
+        ed.set_text("SELECT 'é'\r\nFROM dual\rWHERE 1=1");
+        assert_eq!(ed.lines, vec!["SELECT 'é'", "FROM dual", "WHERE 1=1"]);
+        // Mid-codepoint byte index inside 'é' must not panic.
+        let _ = ed.visual_col(0, 9);
+        // Single-step undo for multi-char insert_str and clear_line.
+        ed.dirty = false;
+        ed.cursor_row = 0;
+        ed.cursor_col = ed.lines[0].len();
+        ed.insert_str(" -- note\nAND 2=2");
+        assert!(ed.dirty);
+        assert_eq!(ed.lines.len(), 4);
+        ed.undo();
+        assert_eq!(ed.lines.len(), 3);
+
+        ed.dirty = false;
+        ed.cursor_row = 0;
+        ed.clear_line();
+        assert!(ed.dirty);
+        assert_eq!(ed.lines[0], "");
+        ed.undo();
+        assert_eq!(ed.lines[0], "SELECT 'é'");
+    }
+
+    #[test]
+    fn conn_dialog_debug_redacts_password() {
+        let dlg = ConnectionDialog {
+            password: "top_secret_pw".into(),
+            ..Default::default()
+        };
+        let dbg = format!("{:?}", dlg);
+        assert!(!dbg.contains("top_secret_pw"));
+        assert!(dbg.contains("[REDACTED]"));
     }
 }

@@ -132,9 +132,19 @@ fn extract_from_comment(
 ) -> Option<DdlTarget> {
     let raw = &stmt[comment_tok.start..comment_tok.end];
     let (header_len, body_end) = if raw.starts_with("/*+") {
-        (3, raw.len().saturating_sub(2))
+        let end = if raw.ends_with("*/") && raw.len() >= 5 {
+            raw.len() - 2
+        } else {
+            raw.len()
+        };
+        (3, end)
     } else if raw.starts_with("/*") {
-        (2, raw.len().saturating_sub(2))
+        let end = if raw.ends_with("*/") && raw.len() >= 4 {
+            raw.len() - 2
+        } else {
+            raw.len()
+        };
+        (2, end)
     } else if raw.starts_with("--+") {
         (3, raw.len())
     } else if raw.starts_with("--") {
@@ -653,5 +663,13 @@ mod tests {
         assert!(ddl.contains("SAL    NUMBER(7, 2) DEFAULT 0,"));
         assert!(ddl.contains("CONSTRAINT PK_EMP PRIMARY KEY (EMPNO)"));
         assert!(ddl.contains("CREATE INDEX SCOTT.IDX_EMP_SAL"));
+    }
+
+    #[test]
+    fn unterminated_multibyte_block_comment_never_panics() {
+        let s = "/* 你好";
+        let _ = extract_ddl_target(s, s.len(), None, DbType::Oracle);
+        let hint = "/*+ 日本語";
+        let _ = extract_ddl_target(hint, hint.len(), None, DbType::Oracle);
     }
 }

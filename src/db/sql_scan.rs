@@ -109,6 +109,7 @@ pub const KEYWORDS: &[&str] = &[
     "OUTER",
     "PRIMARY",
     "PROCEDURE",
+    "RECURSIVE",
     "REFERENCES",
     "RETURNING",
     "REVOKE",
@@ -513,7 +514,26 @@ fn is_plsql_block_tokens(toks: &[&Token]) -> bool {
     let Some(first) = toks.first() else {
         return false;
     };
-    if is_word_tok(first, "DECLARE") || is_word_tok(first, "BEGIN") {
+    if is_word_tok(first, "DECLARE") {
+        return true;
+    }
+    if is_word_tok(first, "BEGIN") {
+        // Standalone `BEGIN;` or `BEGIN TRANSACTION/WORK/ISOLATION/READ/DEFERRABLE/NOT ...;`
+        // is a Postgres transaction start, never an Oracle PL/SQL block.
+        if toks.len() == 1 {
+            return false;
+        }
+        if let Some(second) = toks.get(1) {
+            if is_word_tok(second, "TRANSACTION")
+                || is_word_tok(second, "WORK")
+                || is_word_tok(second, "ISOLATION")
+                || is_word_tok(second, "READ")
+                || is_word_tok(second, "DEFERRABLE")
+                || is_word_tok(second, "NOT")
+            {
+                return false;
+            }
+        }
         return true;
     }
     if !is_word_tok(first, "CREATE") {
@@ -845,11 +865,12 @@ pub fn statement_ranges(text: &str) -> Vec<(usize, usize, String)> {
                 // Fast path: only PL/SQL-looking heads need the tokenize scan;
                 // plain SELECT/DML streams never pay the O(n²) re-tokenize.
                 let keep_collecting = if !saw_dollar_quote && !acc.is_empty() {
-                    let head = acc
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or("")
-                        .to_ascii_uppercase();
+                    let stripped = crate::db::connection::strip_leading_comments(acc);
+                    let head_len = stripped
+                        .bytes()
+                        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                        .count();
+                    let head = stripped[..head_len].to_ascii_uppercase();
                     let looks_plsql = matches!(
                         head.as_str(),
                         "DECLARE" | "BEGIN" | "CREATE" | "PROCEDURE" | "FUNCTION" | "PACKAGE" | "TRIGGER"
@@ -1032,5 +1053,20 @@ mod tests {
         let line = "é";
         let w = word_before(line, 1);
         assert_eq!(w.start, 0);
+    }
+
+    #[test]
+    fn statement_ranges_splits_pg_begin_tx_and_handles_commented_plsql() {
+        let pg_tx = statement_ranges("BEGIN;\nUPDATE emp SET sal = 1;\nCOMMIT;");
+        assert_eq!(pg_tx.len(), 3);
+        assert_eq!(pg_tx[0].2, "BEGIN");
+        assert_eq!(pg_tx[1].2, "UPDATE emp SET sal = 1");
+        assert_eq!(pg_tx[2].2, "COMMIT");
+
+        let commented_plsql = statement_ranges("-- header\nBEGIN\n  NULL;\nEND;\nSELECT 1;");
+        assert_eq!(commented_plsql.len(), 2);
+        assert!(commented_plsql[0].2.contains("BEGIN"));
+        assert!(commented_plsql[0].2.contains("END"));
+        assert_eq!(commented_plsql[1].2, "SELECT 1");
     }
 }

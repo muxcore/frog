@@ -88,8 +88,8 @@ pub struct CliArgs {
     #[arg(short = 'c', long, env = "FROG_CONNECTION")]
     pub connection: Option<String>,
 
-    #[arg(long, env = "FROG_MAX_ROWS", default_value = "1000")]
-    pub max_rows: usize,
+    #[arg(long, env = "FROG_MAX_ROWS")]
+    pub max_rows: Option<usize>,
 
     #[arg(short = 'n', long, env = "FROG_NO_AUTOCOMMIT")]
     pub no_autocommit: bool,
@@ -107,7 +107,7 @@ pub struct ConfigFile {
     pub defaults: Option<DefaultsConfig>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ConnectionEntry {
     pub name: String,
     pub host: String,
@@ -121,6 +121,25 @@ pub struct ConnectionEntry {
     /// Postgres database name. When omitted for postgres entries, `service` is used.
     #[serde(default)]
     pub database: Option<String>,
+    /// Optional Postgres TLS mode (`disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full`).
+    #[serde(default)]
+    pub sslmode: Option<String>,
+}
+
+impl std::fmt::Debug for ConnectionEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionEntry")
+            .field("name", &self.name)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("service", &self.service)
+            .field("user", &self.user)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("db_type", &self.db_type)
+            .field("database", &self.database)
+            .field("sslmode", &self.sslmode)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -162,7 +181,7 @@ pub struct Config {
     pub saved_connections: Vec<ConnectionEntry>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ConnectionParams {
     pub db_type: DbType,
     pub host: String,
@@ -173,6 +192,23 @@ pub struct ConnectionParams {
     pub database: String,
     pub user: String,
     pub password: Option<String>,
+    /// Resolved Postgres TLS mode (from env, URL `?sslmode=`, `.env`, or `config.yml`).
+    pub sslmode: Option<String>,
+}
+
+impl std::fmt::Debug for ConnectionParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionParams")
+            .field("db_type", &self.db_type)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("service", &self.service)
+            .field("database", &self.database)
+            .field("user", &self.user)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("sslmode", &self.sslmode)
+            .finish()
+    }
 }
 
 impl ConnectionParams {
@@ -220,27 +256,35 @@ impl Config {
         };
 
         let args = CliArgs::parse();
-        // Non-connection settings with no clap default conflict: dotenv fills
-        // in only when neither CLI nor real env provided a value (the map
-        // excludes keys already present in the real environment).
+        // Security: `FROG_CONFIG` is never taken from `./.env` so an untrusted
+        // working directory cannot redirect frog to a malicious config file.
+        let config_file = load_config_file(args.config_file.as_deref());
+        let defaults_cfg = config_file.as_ref().and_then(|c| c.defaults.as_ref());
+
+        // Non-connection settings: strict CLI / real env > `.env` > `config.yml defaults` > built-in default.
         // Invalid numbers warn instead of silently falling back.
-        let max_rows = match dotenv_map.get("FROG_MAX_ROWS") {
-            Some(s) => match s.trim().parse::<usize>() {
-                Ok(n) => n,
+        let dotenv_max_rows = dotenv_map.get("FROG_MAX_ROWS").and_then(|s| {
+            match s.trim().parse::<usize>() {
+                Ok(n) => Some(n),
                 Err(_) => {
                     eprintln!(
                         "frog: warning: ignoring invalid FROG_MAX_ROWS='{}' in .env (expected integer)",
                         s
                     );
-                    args.max_rows
+                    None
                 }
-            },
-            None => args.max_rows,
+            }
+        });
+        let max_rows = args
+            .max_rows
+            .or(dotenv_max_rows)
+            .or_else(|| defaults_cfg.and_then(|d| d.max_rows))
+            .unwrap_or(1000);
+        let autocommit = if args.no_autocommit || dotenv_flag(&dotenv_map, "FROG_NO_AUTOCOMMIT") {
+            false
+        } else {
+            defaults_cfg.and_then(|d| d.autocommit).unwrap_or(true)
         };
-        let autocommit = !args.no_autocommit && !dotenv_flag(&dotenv_map, "FROG_NO_AUTOCOMMIT");
-        let extra_config = dotenv_map.get("FROG_CONFIG").map(PathBuf::from);
-        let effective_config = args.config_file.clone().or(extra_config);
-        let config_file = load_config_file(effective_config.as_deref());
         let configured_conns = config_file
             .as_ref()
             .and_then(|c| c.connections.clone())
@@ -345,9 +389,9 @@ impl Config {
             .unwrap_or(180);
 
         // Custom clipboard copy helper (reads text on stdin).
-        // Precedence: FROG_CLIPBOARD_CMD env > .env > config.yml defaults.clipboard_command.
+        // Security: never read from `./.env` (untrusted CWD must not supply a
+        // shell command). Precedence: FROG_CLIPBOARD_CMD real env > config.yml.
         let clipboard_command = env_get("FROG_CLIPBOARD_CMD")
-            .or_else(|| dotenv_map.get("FROG_CLIPBOARD_CMD").cloned())
             .or_else(|| {
                 config_file
                     .as_ref()
@@ -389,6 +433,7 @@ impl Config {
             password: None,
             db_type: Some(connection.db_type),
             database: Some(connection.database.clone()),
+            sslmode: connection.sslmode.clone(),
         }]
     }
 
@@ -426,6 +471,7 @@ impl Config {
             database,
             user: entry.user.clone(),
             password: entry.password.clone(),
+            sslmode: entry.sslmode.clone(),
         }
     }
 
@@ -622,12 +668,12 @@ impl Config {
                             args.user.clone().filter(|s| !s.is_empty())
                         })
                     },
-                    env_get("PGPASSWORD").or_else(|| env_get("ORACLE_PASSWORD")),
+                    env_get("PGPASSWORD"),
                     t2_pg_host.clone().or(t2_host_generic.clone()),
                     parse_dotenv_port(denv("PGPORT"), "PGPORT")
                         .or(t2_port_generic),
                     t2_pg_user.clone().or(t2_user_generic.clone()),
-                    t2_pg_password.clone().or(t2_oracle_password.clone()),
+                    t2_pg_password.clone(),
                 ),
                 DbType::Oracle => (
                     if cli_host_explicit {
@@ -643,24 +689,26 @@ impl Config {
                             args.user.clone().filter(|s| !s.is_empty())
                         })
                     },
-                    env_get("ORACLE_PASSWORD").or_else(|| env_get("PGPASSWORD")),
+                    env_get("ORACLE_PASSWORD"),
                     t2_oracle_host.clone().or(t2_host_generic.clone()),
                     t2_port_generic,
                     t2_oracle_user.clone().or(t2_user_generic.clone()),
-                    t2_oracle_password.clone().or(t2_pg_password.clone()),
+                    t2_oracle_password.clone(),
                 ),
             };
 
         // A connect descriptor belongs to its backend: when the final backend
-        // differs from the descriptor's, its host/port are dropped (tier-1
-        // values always survive). Names (service/database) are kept, since
-        // `-S` doubles as a dbname alias.
-        let (cs_host, cs_port) = match parsed.as_ref() {
-            Some(p) if parsed_meaningful && p.db_type == db_type => (p.host.clone(), p.port),
-            // A connect descriptor belongs to its own backend: on a backend
-            // switch (or garbage input) its endpoint is dropped (names are
-            // kept, see above).
-            _ => (None, None),
+        // differs from the descriptor's, its endpoint, credentials, and TLS
+        // mode are dropped so passwords never leak across backends. Names
+        // (service/database) are kept, since `-S` doubles as a dbname alias.
+        let cs_matches_backend = parsed
+            .as_ref()
+            .is_some_and(|p| parsed_meaningful && p.db_type == db_type);
+        let (cs_host, cs_port) = if cs_matches_backend {
+            let p = parsed.as_ref().unwrap();
+            (p.host.clone(), p.port)
+        } else {
+            (None, None)
         };
         let cs_service = if parsed_meaningful {
             parsed.as_ref().and_then(|p| p.service.clone())
@@ -672,7 +720,7 @@ impl Config {
         } else {
             None
         };
-        let cs_user = if parsed_meaningful {
+        let cs_user = if cs_matches_backend {
             parsed
                 .as_ref()
                 .map(|p| p.user.clone())
@@ -680,8 +728,13 @@ impl Config {
         } else {
             None
         };
-        let cs_password = if parsed_meaningful {
+        let cs_password = if cs_matches_backend {
             parsed.as_ref().and_then(|p| p.password.clone())
+        } else {
+            None
+        };
+        let cs_sslmode = if cs_matches_backend {
+            parsed.as_ref().and_then(|p| p.sslmode.clone())
         } else {
             None
         };
@@ -712,12 +765,12 @@ impl Config {
             .or(t3_user)
             .unwrap_or_default();
         // Password order: explicit tier-1 env > tier-1 connect string >
-        // tier-2 connect string > tier-2 env > named entry. A connect string
+        // tier-2 env > tier-2 connect string > named entry. A connect string
         // never overrides explicit password env vars (per-setting precedence).
         let password = t1_password_be
             .or(if cs_is_tier1 { cs_password.clone() } else { None })
-            .or(if cs_is_tier1 { None } else { cs_password })
             .or(t2_password_be)
+            .or(if cs_is_tier1 { None } else { cs_password })
             .or(t3_password);
 
         match db_type {
@@ -741,6 +794,20 @@ impl Config {
             }
         }
 
+        let t1_sslmode = env_get("PGSSLMODE").or_else(|| env_get("FROG_SSLMODE"));
+        let t2_sslmode = denv("PGSSLMODE").or_else(|| denv("FROG_SSLMODE"));
+        let t3_sslmode = named
+            .filter(|e| e.db_type.unwrap_or(DbType::Oracle) == db_type)
+            .and_then(|e| e.sslmode.clone())
+            .filter(|s| !s.is_empty());
+        let sslmode = t1_sslmode
+            .or(if cs_is_tier1 { cs_sslmode.clone() } else { None })
+            .or(t2_sslmode)
+            .or(if cs_is_tier1 { None } else { cs_sslmode })
+            .or(t3_sslmode)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
         ConnectionParams {
             db_type,
             host,
@@ -749,6 +816,7 @@ impl Config {
             database,
             user,
             password,
+            sslmode,
         }
     }
 
@@ -849,6 +917,7 @@ struct ParsedConnect {
     database: Option<String>,
     user: String,
     password: Option<String>,
+    sslmode: Option<String>,
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -887,17 +956,23 @@ fn parse_postgres_url(cs: &str) -> Option<ParsedConnect> {
     let rest = cs
         .strip_prefix("postgres://")
         .or_else(|| cs.strip_prefix("postgresql://"))?;
-    // Query params (?sslmode=...) are not part of the endpoint: PGSSLMODE /
-    // FROG_SSLMODE control TLS. Warn instead of silently dropping them.
+    // Extract `?sslmode=...` from URL query parameters so TLS intent in
+    // `DATABASE_URL` / `-d postgres://...` is honored rather than silently ignored.
     let (rest, query) = match rest.split_once('?') {
         Some((r, q)) => (r, Some(q)),
         None => (rest, None),
     };
+    let mut sslmode: Option<String> = None;
     if let Some(q) = query {
-        if q.to_ascii_lowercase().contains("sslmode") {
-            eprintln!(
-                "frog: warning: '?sslmode=…' in the URL is ignored — set PGSSLMODE (or FROG_SSLMODE) instead"
-            );
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("sslmode") {
+                    let val = percent_decode(v.trim()).trim().to_ascii_lowercase();
+                    if !val.is_empty() {
+                        sslmode = Some(val);
+                    }
+                }
+            }
         }
     }
     // [user[:password]@]host[:port][/dbname]
@@ -978,6 +1053,7 @@ fn parse_postgres_url(cs: &str) -> Option<ParsedConnect> {
         database,
         user,
         password,
+        sslmode,
     })
 }
 
@@ -994,6 +1070,7 @@ fn parse_connect_string(cs: &str) -> ParsedConnect {
     let mut user = String::new();
     let mut password: Option<String> = None;
     let mut db_type: Option<DbType> = None;
+    let mut sslmode: Option<String> = None;
 
     for part in normalized.split(';') {
         // split_once keeps '=' inside values (e.g. base64 passwords).
@@ -1020,6 +1097,12 @@ fn parse_connect_string(cs: &str) -> ParsedConnect {
                 // not part of the password (use a URL-encoded connect string
                 // if the password itself starts/ends with spaces).
                 "PASSWORD" => password = Some(value.trim().to_string()),
+                "SSLMODE" => {
+                    let v = value.trim().to_ascii_lowercase();
+                    if !v.is_empty() {
+                        sslmode = Some(v);
+                    }
+                }
                 _ => {}
             }
         }
@@ -1049,6 +1132,7 @@ fn parse_connect_string(cs: &str) -> ParsedConnect {
         database,
         user,
         password,
+        sslmode,
     }
 }
 
@@ -1075,9 +1159,46 @@ fn load_config_file(path: Option<&Path>) -> Option<ConfigFile> {
             found_missing.push(p.clone());
             continue;
         }
+        const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+        let file_meta = match std::fs::metadata(p) {
+            Ok(meta) if !meta.is_file() => {
+                last_error = Some(format!("config '{}' is not a regular file", p.display()));
+                continue;
+            }
+            Ok(meta) if meta.len() > MAX_CONFIG_BYTES => {
+                last_error = Some(format!(
+                    "config '{}' exceeds {} byte limit",
+                    p.display(),
+                    MAX_CONFIG_BYTES
+                ));
+                continue;
+            }
+            Err(e) => {
+                last_error = Some(format!("could not stat config '{}': {}", p.display(), e));
+                continue;
+            }
+            Ok(meta) => meta,
+        };
         match std::fs::read_to_string(p) {
             Ok(contents) => match serde_yaml::from_str::<ConfigFile>(&contents) {
                 Ok(cfg) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let has_secret = cfg.connections.as_ref().is_some_and(|list| {
+                            list.iter()
+                                .any(|c| c.password.as_deref().is_some_and(|pw| !pw.is_empty()))
+                        });
+                        let mode = file_meta.permissions().mode() & 0o777;
+                        if has_secret && (mode & 0o077) != 0 {
+                            eprintln!(
+                                "frog: warning: '{}' has loose permissions ({:04o}) and contains saved passwords; run `chmod 600 {}`",
+                                p.display(),
+                                mode,
+                                p.display()
+                            );
+                        }
+                    }
                     if let Some(err) = last_error.take() {
                         eprintln!("frog: warning: {}", err);
                     }
@@ -1360,6 +1481,7 @@ mod tests {
             password: None,
             db_type: Some(DbType::Postgres),
             database: Some("myapp".into()),
+            sslmode: None,
         };
         let c = Config::resolve_connection(&parse_args(), &empty, Some(&entry));
         assert_eq!(c.db_type, DbType::Postgres);
@@ -1373,5 +1495,48 @@ mod tests {
         let c2 = Config::resolve_connection(&parse_args(), &empty, Some(&entry));
         assert_eq!(c2.host, "pg.real");
         assert_eq!(c2.port, 5433);
+    }
+
+    #[test]
+    fn postgres_url_and_keyval_extract_sslmode() {
+        let p = parse_postgres_url("postgres://bob:pw@db1:5432/app?sslmode=verify-full&foo=bar")
+            .unwrap();
+        assert_eq!(p.sslmode.as_deref(), Some("verify-full"));
+
+        let kv = parse_connect_string("HOST=db1;DATABASE=app;USER=bob;SSLMODE=require");
+        assert_eq!(kv.sslmode.as_deref(), Some("require"));
+    }
+
+    #[test]
+    fn resolve_isolates_passwords_across_backends_and_redacts_debug() {
+        let _g = EnvGuard::clear(CONN_ENV_KEYS);
+        let empty = std::collections::HashMap::new();
+        std::env::set_var("ORACLE_PASSWORD", "ora_secret");
+        std::env::set_var("PGHOST", "pg.local");
+        std::env::set_var("PGUSER", "bob");
+        let pg = Config::resolve_connection(&parse_args(), &empty, None);
+        assert_eq!(pg.db_type, DbType::Postgres);
+        assert_eq!(pg.password, None);
+
+        // Redacted Debug output never contains plaintext secrets.
+        let entry = ConnectionEntry {
+            name: "prod".into(),
+            host: "db1".into(),
+            port: 5432,
+            service: String::new(),
+            user: "bob".into(),
+            password: Some("super_secret_pw".into()),
+            db_type: Some(DbType::Postgres),
+            database: Some("app".into()),
+            sslmode: Some("verify-full".into()),
+        };
+        let dbg_entry = format!("{:?}", entry);
+        assert!(!dbg_entry.contains("super_secret_pw"));
+        assert!(dbg_entry.contains("[REDACTED]"));
+
+        let params = Config::params_from_entry(&entry);
+        let dbg_params = format!("{:?}", params);
+        assert!(!dbg_params.contains("super_secret_pw"));
+        assert!(dbg_params.contains("[REDACTED]"));
     }
 }

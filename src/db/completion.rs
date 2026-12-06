@@ -178,7 +178,10 @@ impl CompletionPopup {
 // ---------------------------------------------------------------------------
 
 pub fn analyze(text: &str, cursor: usize, dialect: DbType) -> CompletionContext {
-    let cursor = cursor.min(text.len());
+    let mut cursor = cursor.min(text.len());
+    while cursor > 0 && !text.is_char_boundary(cursor) {
+        cursor -= 1;
+    }
     let line_start = text[..cursor].rfind('\n').map(|i| i + 1).unwrap_or(0);
     let line_end = text[line_start..]
         .find('\n')
@@ -1182,6 +1185,15 @@ mod tests {
     fn cte_names_are_parsed() {
         let ctx = analyze_at("WITH recent AS (SELECT * FROM emp) SELECT * FROM ");
         assert!(ctx.ctes.iter().any(|c| c == "recent"));
+        let rec = analyze_at("WITH RECURSIVE tree AS (SELECT 1) SELECT * FROM ");
+        assert!(rec.ctes.iter().any(|c| c == "tree"));
+    }
+
+    #[test]
+    fn analyze_floors_mid_char_cursor_without_panic() {
+        // 'é' is 2 bytes: byte offset 9 lands inside 'é'.
+        let sql = "SELECT 'é'";
+        let _ = analyze(sql, 9, DbType::Oracle);
     }
 
     fn item(label: &str) -> CompletionItem {
