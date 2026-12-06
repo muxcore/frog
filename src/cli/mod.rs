@@ -45,12 +45,15 @@ descriptor belongs to its backend (switching backend drops its host/port).\n\
     PGHOST=db1.local PGPORT=5432 PGDATABASE=myapp PGUSER=scott PGPASSWORD=tiger\n\
     PGSSLMODE=require (disable|prefer|allow|require|verify-ca|verify-full;\n\
         FROG_SSLMODE alias; default disable; require+ for managed/hostssl servers)\n\
+        (disable skips the TLS handshake entirely — use it on trusted LANs)\n\
 \n\
   Other:\n\
     FROG_CONFIG=~/.config/frog/prod.yml  FROG_MAX_ROWS=10000  FROG_NO_AUTOCOMMIT=true\n\
     -c/--connection NAME (FROG_CONNECTION): saved entry from config.yml connections[]\n\
     FROG_SESSION_REFRESH_SECS=60 (F2 auto-refresh, seconds; 0 = manual only)\n\
     FROG_CLIPBOARD_CMD='clip.exe' (custom copy helper; auto-detected on WSL/Windows)\n\
+    FROG_MAX_VALUE_BYTES=2000 (per-value display/wire cap; […truncated N bytes] past it)\n\
+    FROG_SSLMODE=disable saves the TLS handshake bytes on trusted LANs (default)\n\
 \n\
   A .env file in the startup directory is read as a fallback for all of the above.\n"
 )]

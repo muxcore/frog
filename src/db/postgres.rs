@@ -83,6 +83,10 @@ fn is_tls_fallback_retryable(err: &str) -> bool {
     if lower.contains("password authentication failed")
         || lower.contains("authentication failed")
         || lower.contains("no pg_hba.conf entry")
+        || lower.contains("password:")
+        || lower.contains("sasl")
+        || lower.contains("scram")
+        || lower.contains("md5")
         || lower.contains("role")
             && lower.contains("does not exist")
         || lower.contains("database")
@@ -130,6 +134,31 @@ pub fn tls_unavailable_reason() -> Option<String> {
             }
         })
         .clone()
+}
+
+/// Per-endpoint cache of TLS handshake outcomes (`host:port` -> TLS ok).
+/// With `prefer`/`allow`, a previously failed TLS probe skips the TLS
+/// handshake on later connects and goes straight to plaintext, saving a
+/// full wasted handshake per connect. Successes are cached too so the fast
+/// path stays a single attempt.
+fn tls_probe_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, bool>> {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<std::sync::Mutex<std::collections::HashMap<String, bool>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn tls_probe_cached(endpoint: &str) -> Option<bool> {
+    tls_probe_cache()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(endpoint).copied())
+}
+
+fn tls_probe_record(endpoint: &str, ok: bool) {
+    if let Ok(mut m) = tls_probe_cache().lock() {
+        m.insert(endpoint.to_string(), ok);
+    }
 }
 
 /// Build a TLS connector with a hint that names the missing system libs when
@@ -368,7 +397,9 @@ impl PgConnection {
                     let mut vals = Vec::with_capacity(row.len());
                     for i in 0..row.len() {
                         let s = match row.try_get(i) {
-                            Ok(Some(v)) => v.to_string(),
+                            Ok(Some(v)) => {
+                                super::connection::truncate_display_value(v.to_string())
+                            }
                             _ => self.null_display.clone(),
                         };
                         byte_count += s.len();
@@ -422,10 +453,21 @@ impl PgConnection {
         if !password.is_empty() {
             cfg.password(password);
         }
-        cfg.connect_timeout(std::time::Duration::from_secs(10));
+        cfg.connect_timeout(std::time::Duration::from_secs(5));
+        // Idle keepalive keeps long-lived sessions behind NAT/firewalls alive
+        // without extra query traffic (a few small ACK probes, no SQL bytes).
+        cfg.keepalives(true);
+        cfg.keepalives_idle(std::time::Duration::from_secs(30));
+        cfg.keepalives_interval(std::time::Duration::from_secs(10));
         let mode = pg_sslmode();
         let wants_tls = sslmode_wants_tls(&mode);
-        let (client, use_tls) = if !wants_tls {
+        let endpoint = format!("{}:{}", host, port);
+        // `prefer`/`allow` with a previously failed TLS probe skip the TLS
+        // handshake entirely and go straight to plaintext (one connection
+        // instead of two). A cached success (or no entry) tries TLS first.
+        let skip_tls_probe =
+            sslmode_fallback_allowed(&mode) && tls_probe_cached(&endpoint) == Some(false);
+        let (client, use_tls) = if !wants_tls || skip_tls_probe {
             let client = cfg.connect(postgres::NoTls).map_err(|e| {
                 anyhow::anyhow!(
                     "{}",
@@ -435,8 +477,12 @@ impl PgConnection {
             (client, false)
         } else {
             match cfg.connect(make_tls_connector()?) {
-                Ok(client) => (client, true),
+                Ok(client) => {
+                    tls_probe_record(&endpoint, true);
+                    (client, true)
+                }
                 Err(e) if sslmode_fallback_allowed(&mode) && is_tls_fallback_retryable(&e.to_string()) => {
+                    tls_probe_record(&endpoint, false);
                     let client = cfg.connect(postgres::NoTls).map_err(|e2| {
                         anyhow::anyhow!(
                             "{}\n(TLS attempt also failed: {})",
@@ -560,7 +606,10 @@ impl PgConnection {
             .lock()
             .map_err(|e| anyhow::anyhow!("connection locked: {}", e))?;
         let stmt = client
-            .prepare("SELECT COALESCE(query, '') FROM pg_stat_activity WHERE pid = $1")
+            .prepare(
+                "SELECT LEFT(COALESCE(query, ''), 2000), octet_length(COALESCE(query, '')) \
+                 FROM pg_stat_activity WHERE pid = $1",
+            )
             .map_err(|e| anyhow::anyhow!("{}", e))?;
         let rows = client
             .query(&stmt, &[&pid])
@@ -568,13 +617,20 @@ impl PgConnection {
         match rows.into_iter().next() {
             Some(row) => {
                 let q: String = row.try_get(0).unwrap_or_default();
+                let total: i64 = row.try_get(1).unwrap_or(0);
                 if q.trim().is_empty() {
                     Err(anyhow::anyhow!(
                         "backend {} has no current query (idle)",
                         pid
                     ))
+                } else if (total as usize) > q.len() {
+                    Ok(format!(
+                        "{}[…truncated {} bytes]",
+                        q,
+                        (total as usize).saturating_sub(q.len())
+                    ))
                 } else {
-                    Ok(q)
+                    Ok(super::connection::truncate_display_value(q))
                 }
             }
             None => Err(anyhow::anyhow!("backend {} is gone", pid)),
@@ -817,7 +873,7 @@ impl PgConnection {
                     .prepare(
                         "SELECT c.oid::bigint, c.relkind::text, \
                                 CASE WHEN c.relkind = 'p' THEN pg_get_partkeydef(c.oid) ELSE '' END, \
-                                COALESCE(obj_description(c.oid, 'pg_class'), '') \
+                                LEFT(COALESCE(obj_description(c.oid, 'pg_class'), ''), 2000) \
                          FROM pg_catalog.pg_class c \
                          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
                          WHERE n.nspname = $1 AND c.relname = $2",
@@ -839,9 +895,9 @@ impl PgConnection {
                         "SELECT a.attname, \
                                 pg_catalog.format_type(a.atttypid, a.atttypmod), \
                                 NOT a.attnotnull, \
-                                COALESCE(pg_catalog.pg_get_expr(ad.adbin, ad.adrelid), ''), \
+                                LEFT(COALESCE(pg_catalog.pg_get_expr(ad.adbin, ad.adrelid), ''), 2000), \
                                 a.attidentity::text, \
-                                COALESCE(col_description(a.attrelid, a.attnum), '') \
+                                LEFT(COALESCE(col_description(a.attrelid, a.attnum), ''), 2000) \
                          FROM pg_catalog.pg_attribute a \
                          LEFT JOIN pg_catalog.pg_attrdef ad \
                            ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum \
@@ -1091,12 +1147,15 @@ impl PgConnection {
             }
             _ => {
                 // Functions/procedures: emit all overloads cleanly.
+                // Wire-saving: fetch only a LEFT() prefix plus the full byte
+                // length so a huge plpgsql body doesn't cross the wire.
                 let stmt = client
                     .prepare(
-                        "SELECT pg_get_functiondef(p.oid) FROM pg_proc p \
-                         JOIN pg_namespace n ON n.oid = p.pronamespace \
-                         WHERE n.nspname = $1 AND p.proname = $2 \
-                         ORDER BY p.oid LIMIT 10",
+                        "SELECT LEFT(d.def, 2000), octet_length(d.def) FROM \
+                         (SELECT pg_get_functiondef(p.oid) AS def FROM pg_proc p \
+                          JOIN pg_namespace n ON n.oid = p.pronamespace \
+                          WHERE n.nspname = $1 AND p.proname = $2 \
+                          ORDER BY p.oid LIMIT 10) AS d",
                     )
                     .map_err(|e| anyhow::anyhow!("{}", verbose_pg_error(&e)))?;
                 let rows = client
@@ -1104,7 +1163,23 @@ impl PgConnection {
                     .map_err(|e| anyhow::anyhow!("{}", verbose_pg_error(&e)))?;
                 let defs: Vec<String> = rows
                     .into_iter()
-                    .filter_map(|r| r.try_get::<_, String>(0).ok())
+                    .filter_map(|r| {
+                        let prefix: String = r.try_get(0).unwrap_or_default();
+                        let total: i64 = r.try_get(1).unwrap_or(0);
+                        if prefix.trim().is_empty() {
+                            return None;
+                        }
+                        let full = if (total as usize) > prefix.len() {
+                            format!(
+                                "{}[…truncated {} bytes]",
+                                prefix,
+                                (total as usize).saturating_sub(prefix.len())
+                            )
+                        } else {
+                            prefix
+                        };
+                        Some(full)
+                    })
                     .filter(|s| !s.trim().is_empty())
                     .map(|s| {
                         let t = s.trim_end();

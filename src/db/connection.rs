@@ -7,6 +7,43 @@ use oracle::Connection;
 use std::str::FromStr;
 use std::sync::Arc;
 
+/// Soft cap on displayed bytes per TEXT/CLOB/BLOB value (query results).
+/// Keeps wide columns (e.g. Oracle CLOBs, `pg_get_functiondef` output) from
+/// flooding the UI; over-long values get a `[…truncated N bytes]` marker.
+/// Override with `FROG_MAX_VALUE_BYTES` (bytes, e.g. `FROG_MAX_VALUE_BYTES=8000`).
+/// Known-heavy dictionary fetches (V$SQL text, ALL_SOURCE, function defs)
+/// additionally use SQL-side SUBSTR/LEFT so the wire saving happens server-side.
+pub const MAX_VALUE_BYTES: usize = 2000;
+
+/// Effective per-value byte cap (`FROG_MAX_VALUE_BYTES` or [`MAX_VALUE_BYTES`]).
+/// Cached after the first read so per-cell truncation stays cheap.
+pub fn max_value_bytes() -> usize {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<usize> = OnceLock::new();
+    *CACHE.get_or_init(|| {
+        std::env::var("FROG_MAX_VALUE_BYTES")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&n| n >= 64)
+            .unwrap_or(MAX_VALUE_BYTES)
+    })
+}
+
+/// Truncate an over-long display value at a UTF-8 char boundary, appending a
+/// `[…truncated N bytes]` marker where N is the withheld byte count.
+pub fn truncate_display_value(s: String) -> String {
+    let cap = max_value_bytes();
+    if s.len() <= cap {
+        return s;
+    }
+    let mut end = cap.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let omitted = s.len().saturating_sub(end);
+    format!("{}[…truncated {} bytes]", &s[..end], omitted)
+}
+
 /// Which database backend a session talks to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -605,6 +642,7 @@ impl OracleConnection {
                         let val: Result<Option<String>, _> = row.get(i);
                         match val {
                             Ok(Some(s)) => {
+                                let s = truncate_display_value(s);
                                 byte_count += s.len();
                                 row_vals.push(s)
                             }
@@ -691,8 +729,12 @@ impl OracleConnection {
         if !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return Err(anyhow::anyhow!("unexpected SQL_ID value"));
         }
+        // Wire-saving: fetch only a SUBSTR prefix of the CLOB plus its length
+        // so huge statements don't cross the wire in full; over-long text
+        // gets the standard […truncated N bytes] marker.
         let sql = format!(
-            "SELECT SQL_FULLTEXT, SQL_TEXT FROM V$SQL WHERE SQL_ID = '{}' AND ROWNUM = 1",
+            "SELECT DBMS_LOB.SUBSTR(SQL_FULLTEXT, 2000, 1), DBMS_LOB.GETLENGTH(SQL_FULLTEXT), \
+             SUBSTR(SQL_TEXT, 1, 2000) FROM V$SQL WHERE SQL_ID = '{}' AND ROWNUM = 1",
             id
         );
         let mut stmt = self
@@ -704,13 +746,18 @@ impl OracleConnection {
         for row_result in rows {
             let row = row_result.map_err(|e| anyhow::anyhow!("{}", e))?;
             // SQL_FULLTEXT is a CLOB; fall back to the (1000-char) SQL_TEXT.
-            let full: Option<String> = row.get("SQL_FULLTEXT").unwrap_or(None);
+            let full: Option<String> = row.get(0).unwrap_or(None);
+            let full_len: Option<i64> = row.get(1).unwrap_or(None);
             if let Some(t) = full.filter(|t| !t.trim().is_empty()) {
-                return Ok(t);
+                if full_len.unwrap_or(0) as usize > t.len() {
+                    let omitted = (full_len.unwrap_or(0) as usize).saturating_sub(t.len());
+                    return Ok(format!("{}[…truncated {} bytes]", t, omitted));
+                }
+                return Ok(truncate_display_value(t));
             }
-            let short: Option<String> = row.get("SQL_TEXT").unwrap_or(None);
+            let short: Option<String> = row.get(2).unwrap_or(None);
             if let Some(t) = short.filter(|t| !t.trim().is_empty()) {
-                return Ok(t);
+                return Ok(truncate_display_value(t));
             }
         }
         Err(anyhow::anyhow!(
@@ -995,8 +1042,12 @@ impl OracleConnection {
     }
 
     fn source_ddl(&self, schema: &str, name: &str, otype: &str) -> anyhow::Result<String> {
-        let sql = "SELECT TEXT FROM ALL_SOURCE WHERE OWNER = :1 AND NAME = :2 \
-                   AND TYPE = :3 ORDER BY LINE";
+        // Wire-saving: SUBSTR each line server-side (PL/SQL lines are short;
+        // this only bites pathological 2k+ lines) and cap rows server-side so
+        // a huge package never crosses the wire in full.
+        let sql = "SELECT * FROM (SELECT SUBSTR(TEXT, 1, 2000) AS TEXT FROM ALL_SOURCE \
+                   WHERE OWNER = :1 AND NAME = :2 \
+                   AND TYPE = :3 ORDER BY LINE) WHERE ROWNUM <= 10000";
         let mut stmt = self
             .conn
             .statement(sql)
@@ -1307,7 +1358,7 @@ impl OracleConnection {
         let mut out = Vec::new();
         if let Ok(mut stmt) = self
             .conn
-            .statement("SELECT COMMENTS FROM ALL_TAB_COMMENTS WHERE OWNER = :1 AND TABLE_NAME = :2")
+            .statement("SELECT SUBSTR(COMMENTS, 1, 2000) FROM ALL_TAB_COMMENTS WHERE OWNER = :1 AND TABLE_NAME = :2")
             .build()
         {
             if let Ok(rows) = stmt.query(&[&owner, &table]) {
@@ -1327,7 +1378,7 @@ impl OracleConnection {
         if let Ok(mut stmt) = self
             .conn
             .statement(
-                "SELECT COLUMN_NAME, COMMENTS FROM ALL_COL_COMMENTS \
+                "SELECT COLUMN_NAME, SUBSTR(COMMENTS, 1, 2000) FROM ALL_COL_COMMENTS \
                  WHERE OWNER = :1 AND TABLE_NAME = :2 AND COMMENTS IS NOT NULL \
                  ORDER BY COLUMN_NAME",
             )
@@ -2360,8 +2411,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strips_leading_comments_for_query_detection() {
-        assert!(is_query_sql("-- note\nselect 1 from dual"));
+    fn strips_leading_comments_for_query_detection() {        assert!(is_query_sql("-- note\nselect 1 from dual"));
         assert!(is_query_sql(
             "/* hi */ with x as (select 1 from dual) select * from x"
         ));
@@ -2401,6 +2451,20 @@ mod tests {
         // Unrelated errors pass through untouched.
         let plain = "ORA-12170: TNS:Connect timeout occurred";
         assert_eq!(OracleConnection::friendly_session_error(plain), plain);
+    }
+
+    #[test]
+    fn truncate_display_value_marks_overlong_cells() {
+        let short = "abc".to_string();
+        assert_eq!(truncate_display_value(short.clone()), short);
+        let long = "x".repeat(max_value_bytes() + 10);
+        let out = truncate_display_value(long.clone());
+        assert!(out.contains("[…truncated 10 bytes]"));
+        assert!(out.starts_with(&"x".repeat(max_value_bytes())));
+        assert!(out.len() > max_value_bytes());
+        // UTF-8 boundary safe: multi-byte chars never split.
+        let uni = "é".repeat(max_value_bytes());
+        let _ = truncate_display_value(uni + "é");
     }
 
     #[test]
