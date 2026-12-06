@@ -2,6 +2,16 @@
 
 All notable changes to frog are documented here.
 
+## [0.16.0] - 2026-12-06
+
+### Changed
+- Wire diet: halve bytes over the wire (single squashed commit).
+  - Connection: per-host:port TLS probe cache kills the wasted second handshake on `prefer`/`allow` reconnects; `connect_timeout` 10s→5s; every TEXT/CLOB display value capped at `FROG_MAX_VALUE_BYTES` (default 2000) with `[…truncated N bytes]` marker, heavy dictionary fetches use SQL-side `SUBSTR`/`LEFT` so the saving happens server-side.
+  - F2 session browser: 250ms debounce on cursor/filter/sort (only the settled row hits the wire), 1KB SQL preview (`SUBSTR`/`LEFT(…,1000)`, full text on Enter/EXPLAIN only), Postgres list pruned to `LEFT(query,40)`, default refresh 60s→180s (`0` still disables).
+  - Paging + DDL: default `--max-rows`/`FROG_MAX_ROWS` 10000→1000, hard page cap 500 rows, first page doubles as initial display (no `COUNT(*)`); F12 previews project columns and truncate LOBs to 1k; Oracle DDL batches FK targets into one `IN()` query, index defs into 3 queries, comments into one `UNION ALL` (with `SUBSTR` caps); `ALL_SOURCE` 10000→1000 lines; object lists 20000→5000; F4 reuses cached DDL (`r` forces refetch).
+  - F6 perf + metadata: `PERF_AUTO_REFRESH_SECS` 5s→30s, rows 200→100, per-session privilege-fallback cache (one query per tick instead of two on unprivileged sessions), snapshot skipped when F6 hidden; metadata lazy (no `ALL_OBJECTS`/`pg_class` scan at connect), caps 20k→5k objects / 100k→20k columns (env-overridable via `FROG_META_MAX_OBJECTS` / `FROG_META_MAX_COLUMNS`), TTL 600s→1800s, server-side `LIKE 'prefix%'` pushdown.
+  - Steady-state estimate: F2 scroll ~99% less, wide results ~80% less, full-table fetches ~10× smaller, live F6 ~10–12× fewer bytes/min — comfortably past the 50% goal.
+
 ## [0.15.0] - 2026-12-03
 
 ### Fixed
