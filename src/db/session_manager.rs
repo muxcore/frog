@@ -7,7 +7,7 @@ use crate::db::ddl::{self, DdlTarget, DescribedObject};
 use crate::db::metadata::{self, MetaKind, MetaMsg, MetaRequest, MetadataStore};
 use crate::db::perf::{self, PerfHistory, PerfSnapshot};
 use crate::db::postgres::{pg_quote_ident, PgConnection};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -1176,6 +1176,12 @@ pub struct Session {
     pub perf_history: PerfHistory,
     /// Cached F6 query results keyed by query index.
     pub perf_results: HashMap<usize, QueryRow>,
+    /// F6 query indexes whose primary DBA SQL previously failed with a
+    /// privilege/object error, so the cheaper fallback SQL runs directly
+    /// instead of paying for the failing primary on every refresh.
+    /// Cleared on (re)connect; a manual re-run (`Enter`/`R`) retries the
+    /// primary once in case grants were fixed.
+    pub perf_fallback_cache: HashSet<usize>,
     /// True while an F6 background refresh/query is running.
     pub perf_loading: bool,
     /// Shared latest request sequence so superseded rapid F6 cursor moves skip DB work.
@@ -1921,6 +1927,7 @@ impl Session {
             perf_snapshot_error: None,
             perf_history: PerfHistory::default(),
             perf_results: HashMap::new(),
+            perf_fallback_cache: HashSet::new(),
             perf_loading: false,
             perf_latest_seq: Arc::new(AtomicU64::new(0)),
         }
@@ -2070,6 +2077,10 @@ pub struct PerfMsg {
     pub query_idx: usize,
     pub snapshot: Option<Result<PerfSnapshot, String>>,
     pub query_result: Option<QueryRow>,
+    /// True when the worker ran the fallback SQL directly (primary known bad).
+    pub used_fallback: bool,
+    /// True when the primary SQL failed with a privilege/object error.
+    pub priv_failed: bool,
 }
 
 /// `(session_id, job_seq, result_row, is_final_for_job)`
@@ -3047,7 +3058,10 @@ impl SessionManager {
                     sess.perf_history = PerfHistory::default();
                     sess.perf_loading = false;
                     sess.perf_last_refresh = None;
-                    self.request_bootstrap(idx);
+                    sess.perf_fallback_cache.clear();
+                    // No eager metadata bootstrap: schemas/objects load lazily
+                    // on first completion use, so connecting never scans
+                    // ALL_OBJECTS / pg_class for users who never complete.
                 }
                 Err(err) => {
                     let sess = &mut self.sessions[idx];
@@ -3300,7 +3314,7 @@ impl SessionManager {
         );
     }
 
-    fn request_objects(&mut self, idx: usize, schemas: Vec<String>) {
+    fn request_objects(&mut self, idx: usize, schemas: Vec<(String, Option<String>)>) {
         let Some(conn) = self.connection_for(idx) else {
             return;
         };
@@ -3308,7 +3322,7 @@ impl SessionManager {
         let id = self.sessions[idx].id;
         let generation = self.sessions[idx].metadata.generation;
         let exec_lock = self.sessions[idx].exec_lock.clone();
-        for schema in schemas {
+        for (schema, prefix) in schemas {
             let key = format!("o:{}", metadata::norm_ident(dialect, &schema, false));
             if !self.sessions[idx].metadata.pending.insert(key) {
                 continue;
@@ -3321,6 +3335,7 @@ impl SessionManager {
                 generation,
                 MetaRequest::Objects {
                     schema: schema.clone(),
+                    prefix,
                 },
             );
         }
@@ -3378,7 +3393,7 @@ impl SessionManager {
         }
 
         let mut want_bootstrap = false;
-        let mut object_schemas: Vec<String> = Vec::new();
+        let mut object_schemas: Vec<(String, Option<String>)> = Vec::new();
         let mut column_refs: Vec<TableRef> = Vec::new();
 
         {
@@ -3406,7 +3421,21 @@ impl SessionManager {
                 };
                 if let Some(schema) = schema {
                     if store.objects_need_load(&schema) {
-                        object_schemas.push(schema);
+                        // No prefix when the qualifier is a full schema name:
+                        // the user wants the whole (capped) list.
+                        object_schemas.push((schema, None));
+                    }
+                } else if ctx.parts.len() == 1 {
+                    // A partial word that is not a schema name is most likely
+                    // a partial object name in the current schema — push the
+                    // prefix to the server so huge schemas transfer only the
+                    // matching rows instead of the full list.
+                    let q = &ctx.parts[0];
+                    if !current.is_empty()
+                        && !q.text.is_empty()
+                        && store.objects_need_load(&current)
+                    {
+                        object_schemas.push((current.clone(), Some(q.text.clone())));
                     }
                 }
             }
@@ -3480,7 +3509,6 @@ impl SessionManager {
                 MetaKind::Bootstrap {
                     current_schema,
                     schemas,
-                    objects,
                 } => {
                     sess.metadata.pending.remove("*");
                     let mut ok = true;
@@ -3498,23 +3526,20 @@ impl SessionManager {
                             ok = false;
                         }
                     }
-                    match objects {
-                        Ok((schema, objs)) => sess.metadata.put_objects(&schema, objs),
-                        Err(e) => {
-                            sess.metadata.mark_error(e);
-                            ok = false;
-                        }
-                    }
                     if ok {
                         sess.metadata.mark_ok();
                     }
                 }
-                MetaKind::Objects { schema, objects } => {
+                MetaKind::Objects {
+                    schema,
+                    complete,
+                    objects,
+                } => {
                     let key = format!("o:{}", sess.metadata.schema_key(&schema));
                     sess.metadata.pending.remove(&key);
                     match objects {
                         Ok(objs) => {
-                            sess.metadata.put_objects(&schema, objs);
+                            sess.metadata.put_objects(&schema, objs, complete);
                             sess.metadata.mark_ok();
                         }
                         Err(e) => sess.metadata.mark_error(e),
@@ -5510,8 +5535,27 @@ impl SessionManager {
 
     // ---------------- F6 Performance & DBA Dashboard ----------------
 
-    /// Auto-refresh cadence when live `a` mode is enabled in F6.
-    pub const PERF_AUTO_REFRESH_SECS: u64 = 5;
+    /// Auto-refresh cadence when live `a` mode is enabled in F6. 30s keeps a
+    /// live-ish dashboard while cutting steady-state wire bytes ~6x vs the
+    /// old 5s cadence (each tick is a snapshot + a full DBA query).
+    pub const PERF_AUTO_REFRESH_SECS: u64 = 30;
+
+    /// Row cap for F6 DBA queries. Diagnostic top-N queries already limit to
+    /// 30 in SQL; 100 bounds the un-limited ones (session lists) while still
+    /// filling the viewport several times over.
+    pub const PERF_MAX_ROWS: usize = 100;
+
+    /// Error fragments meaning "this DBA view is not visible to us" (missing
+    /// grant / object). Used to run the cheaper fallback SQL directly on
+    /// later refreshes instead of paying for the failing primary every tick.
+    fn perf_is_priv_error(err_txt: &str) -> bool {
+        err_txt.contains("ORA-00942")
+            || err_txt.contains("ORA-01031")
+            || err_txt.contains("42P01")
+            || err_txt.contains("42501")
+            || err_txt.to_ascii_lowercase().contains("does not exist")
+            || err_txt.to_ascii_lowercase().contains("permission denied")
+    }
 
     /// Enter the F6 Performance dashboard and kick off an initial snapshot +
     /// query run if connected.
@@ -5548,7 +5592,9 @@ impl SessionManager {
 
     /// Jump directly to DBA query `query_idx`. When `force_run` is true (e.g.
     /// `1`..`0` keys or `Enter`), always re-executes against the DB; otherwise
-    /// reuses a cached result if present.
+    /// reuses a cached result if present. A forced run also retries the
+    /// primary SQL once, clearing a cached privilege-fallback in case grants
+    /// were fixed since.
     pub fn select_perf_query(&mut self, query_idx: usize, force_run: bool) {
         let count = perf::perf_queries_for(self.active_db_type()).len();
         if count == 0 {
@@ -5565,6 +5611,9 @@ impl SessionManager {
                 sess.perf_col_scroll = 0;
                 sess.perf_sql_scroll = 0;
             }
+            if force_run {
+                sess.perf_fallback_cache.remove(&clamped);
+            }
         }
         let cached = self.sessions[idx].perf_results.contains_key(&clamped);
         if force_run || !cached {
@@ -5572,7 +5621,7 @@ impl SessionManager {
         }
     }
 
-    /// Toggle 5-second live `btop`-style auto-refresh (`a` in F6).
+    /// Toggle 30-second live `btop`-style auto-refresh (`a` in F6).
     pub fn toggle_perf_auto_refresh(&mut self) {
         let idx = self.active_idx;
         let on = {
@@ -5627,9 +5676,12 @@ impl SessionManager {
     }
 
     /// Spawn a background worker to run the selected F6 DBA query and
-    /// optionally refresh the top health snapshot.
+    /// optionally refresh the top health snapshot (skipped unless the F6 view
+    /// is actually visible, so background ticks never move bytes).
     pub fn refresh_performance(&mut self, include_snapshot: bool) {
         let idx = self.active_idx;
+        let include_snapshot =
+            include_snapshot && self.sessions[idx].mode == SessionMode::Performance;
         let db_type = self.active_db_type();
         let specs = perf::perf_queries_for(db_type);
         if specs.is_empty() {
@@ -5638,6 +5690,10 @@ impl SessionManager {
         let query_idx = self.sessions[idx].perf_cursor.min(specs.len() - 1);
         let spec = specs[query_idx];
         let conn = self.active_connection();
+        // A cached privilege failure means the primary is known-bad: run the
+        // fallback directly (one query instead of primary-then-fallback).
+        let use_fallback = self.sessions[idx].perf_fallback_cache.contains(&query_idx)
+            && spec.fallback_sql.is_some();
 
         let (sid, req, latest_seq, exec_lock) = {
             let sess = &mut self.sessions[idx];
@@ -5665,8 +5721,10 @@ impl SessionManager {
                         "Not connected. Use Ctrl+O to connect.".into(),
                         0,
                         0,
-                        200,
+                        Self::PERF_MAX_ROWS,
                     )),
+                    used_fallback: false,
+                    priv_failed: false,
                 });
                 return;
             };
@@ -5684,18 +5742,23 @@ impl SessionManager {
                 None
             };
 
-            let mut qr = c.execute_query(spec.sql, 200);
-            if qr.is_error {
+            let mut qr;
+            let mut priv_failed = false;
+            if use_fallback {
+                // Primary is known-bad for this session: one cheap query.
+                qr = c.execute_query(
+                    spec.fallback_sql.unwrap_or(spec.sql),
+                    Self::PERF_MAX_ROWS,
+                );
+            } else {
+                qr = c.execute_query(spec.sql, Self::PERF_MAX_ROWS);
+            }
+            if qr.is_error && !use_fallback {
                 let err_txt = qr.error_msg.as_deref().unwrap_or("");
-                let missing_obj_or_priv = err_txt.contains("ORA-00942")
-                    || err_txt.contains("ORA-01031")
-                    || err_txt.contains("42P01")
-                    || err_txt.contains("42501")
-                    || err_txt.to_ascii_lowercase().contains("does not exist")
-                    || err_txt.to_ascii_lowercase().contains("permission denied");
-                if missing_obj_or_priv {
+                if Self::perf_is_priv_error(err_txt) {
+                    priv_failed = true;
                     if let Some(fb) = spec.fallback_sql {
-                        qr = c.execute_query(fb, 200);
+                        qr = c.execute_query(fb, Self::PERF_MAX_ROWS);
                     }
                 }
                 if qr.is_error && c.db_type() == DbType::Oracle {
@@ -5711,6 +5774,8 @@ impl SessionManager {
                 query_idx,
                 snapshot,
                 query_result: Some(qr),
+                used_fallback: use_fallback,
+                priv_failed,
             });
         });
     }
@@ -5748,6 +5813,13 @@ impl SessionManager {
                 if cancelled {
                     sess.set_status("Performance query cancelled");
                 } else {
+                    // Remember privilege failures so the next refresh runs the
+                    // fallback directly (one query, not primary-then-fallback).
+                    // Only queries with a fallback opt in; a primary that
+                    // recovers is retried via manual re-run (cache cleared).
+                    if msg.priv_failed && !msg.used_fallback {
+                        sess.perf_fallback_cache.insert(msg.query_idx);
+                    }
                     sess.perf_results.insert(msg.query_idx, qr);
                 }
             }
@@ -5773,6 +5845,27 @@ mod tests {
     use super::*;
     use crate::db::completion::{CompletionItem, CompletionPopup, ItemKind};
     use crate::db::connection::{MetaObject, MetaObjectKind};
+
+    #[test]
+    fn perf_priv_error_detection_covers_both_backends() {
+        assert!(SessionManager::perf_is_priv_error(
+            "ORA-00942: table or view does not exist"
+        ));
+        assert!(SessionManager::perf_is_priv_error(
+            "ORA-01031: insufficient privileges"
+        ));
+        assert!(SessionManager::perf_is_priv_error(
+            "relation \"pg_stat_statements\" does not exist"
+        ));
+        assert!(SessionManager::perf_is_priv_error(
+            "permission denied for table pg_stat_activity (SQLSTATE 42501)"
+        ));
+        assert!(SessionManager::perf_is_priv_error(
+            "ERROR: relation \"x\" does not exist (42P01)"
+        ));
+        assert!(!SessionManager::perf_is_priv_error("ORA-12170: TNS timeout"));
+        assert!(!SessionManager::perf_is_priv_error("connection refused"));
+    }
 
     fn fake_group(key: &str, objects: Vec<ExplorerTable>) -> ExplorerGroup {
         ExplorerGroup {
@@ -5841,6 +5934,7 @@ mod tests {
                     name: "EMP".into(),
                     kind: MetaObjectKind::Table,
                 }],
+                true,
             );
             sess.metadata.put_columns(
                 "SCOTT",

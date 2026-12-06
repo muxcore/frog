@@ -100,7 +100,7 @@ pub trait DbConnection {
     // existing methods stay...
     fn current_schema(&self) -> anyhow::Result<String>;
     fn list_schemas(&self) -> anyhow::Result<Vec<String>>;                 // already exists
-    fn list_schema_objects(&self, schema: &str) -> anyhow::Result<Vec<MetaObject>>; // 1 query, all kinds
+    fn list_schema_objects(&self, schema: &str, prefix: Option<&str>) -> anyhow::Result<Vec<MetaObject>>; // 1 query, all kinds (+server LIKE)
     fn table_columns_batch(&self, refs: &[TableRef]) -> anyhow::Result<Vec<(TableRef, Vec<ColumnInfo>)>>;
 }
 ```

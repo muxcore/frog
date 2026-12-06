@@ -1627,14 +1627,18 @@ impl PgConnection {
     }
 
     /// Completion: all object names of one schema in one query.
-    pub fn list_schema_objects(&self, schema: &str) -> anyhow::Result<Vec<MetaObject>> {
-        let mut client = self
-            .client
-            .lock()
-            .map_err(|e| anyhow::anyhow!("connection locked: {}", e))?;
-        let stmt = client
-            .prepare(
-                "SELECT * FROM ( \
+    /// `prefix` narrows the scan server-side (`ILIKE 'prefix%'`); `None`
+    /// loads the whole (capped) schema list.
+    pub fn list_schema_objects(
+        &self,
+        schema: &str,
+        prefix: Option<&str>,
+    ) -> anyhow::Result<Vec<MetaObject>> {
+        use crate::db::connection::escape_like_pattern;
+        let cap = crate::db::metadata::max_objects_per_schema();
+        let pattern = prefix.map(|p| format!("{}%", escape_like_pattern(p)));
+        let sql = format!(
+            "SELECT * FROM ( \
                    SELECT c.relname AS name, \
                           CASE c.relkind WHEN 'r' THEN 'TABLE' WHEN 'p' THEN 'TABLE' \
                                WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MVIEW' \
@@ -1643,18 +1647,34 @@ impl PgConnection {
                    FROM pg_catalog.pg_class c \
                    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
                    WHERE n.nspname = $1 AND c.relkind IN ('r','p','v','m','f','S') \
+                   {} \
                    UNION ALL \
                    SELECT p.proname, \
                           CASE p.prokind WHEN 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END \
                    FROM pg_catalog.pg_proc p \
                    JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
                    WHERE n.nspname = $1 \
-                 ) q ORDER BY 1 LIMIT 20000",
-            )
+                   {} \
+                 ) q ORDER BY 1 LIMIT {}",
+            pattern.as_ref().map(|_| "AND c.relname ILIKE $2").unwrap_or(""),
+            pattern.as_ref().map(|_| "AND p.proname ILIKE $2").unwrap_or(""),
+            cap,
+        );
+        let mut client = self
+            .client
+            .lock()
+            .map_err(|e| anyhow::anyhow!("connection locked: {}", e))?;
+        let stmt = client
+            .prepare(&sql)
             .map_err(|e| anyhow::anyhow!("{}", verbose_pg_error(&e)))?;
-        let rows = client
-            .query(&stmt, &[&schema])
-            .map_err(|e| anyhow::anyhow!("{}", verbose_pg_error(&e)))?;
+        let rows = match &pattern {
+            Some(pat) => client
+                .query(&stmt, &[&schema, &pat])
+                .map_err(|e| anyhow::anyhow!("{}", verbose_pg_error(&e)))?,
+            None => client
+                .query(&stmt, &[&schema])
+                .map_err(|e| anyhow::anyhow!("{}", verbose_pg_error(&e)))?,
+        };
         let mut out = Vec::new();
         for row in rows {
             let name: String = row.try_get(0).unwrap_or_default();
@@ -1903,8 +1923,12 @@ impl DbConnection for PgConnection {
     fn current_schema(&self) -> anyhow::Result<String> {
         PgConnection::current_schema(self)
     }
-    fn list_schema_objects(&self, schema: &str) -> anyhow::Result<Vec<MetaObject>> {
-        PgConnection::list_schema_objects(self, schema)
+    fn list_schema_objects(
+        &self,
+        schema: &str,
+        prefix: Option<&str>,
+    ) -> anyhow::Result<Vec<MetaObject>> {
+        PgConnection::list_schema_objects(self, schema, prefix)
     }
     fn table_columns_batch(
         &self,

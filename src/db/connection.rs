@@ -210,7 +210,14 @@ pub trait DbConnection: Send + Sync {
 
     /// All completion-relevant objects of one schema in a single query.
     /// (Calling `list_objects` once per type folder would be ~10 round trips.)
-    fn list_schema_objects(&self, schema: &str) -> anyhow::Result<Vec<MetaObject>>;
+    /// `prefix` is a plain-text name prefix pushed down to a server-side
+    /// `LIKE` filter (`None` = whole schema, capped). Escaping of `%`/`_` is
+    /// handled by the backend.
+    fn list_schema_objects(
+        &self,
+        schema: &str,
+        prefix: Option<&str>,
+    ) -> anyhow::Result<Vec<MetaObject>>;
 
     /// Columns for a small set of table references, batched into as few
     /// round trips as possible. Returns an entry (possibly empty columns) for
@@ -1461,22 +1468,43 @@ impl OracleConnection {
     }
 
     /// Completion: all object names of one schema in one query.
-    pub fn list_schema_objects(&self, schema: &str) -> anyhow::Result<Vec<MetaObject>> {
-        let sql = "SELECT * FROM (SELECT OBJECT_NAME, OBJECT_TYPE FROM ALL_OBJECTS \
+    /// `prefix` narrows the scan server-side (`OBJECT_NAME LIKE 'prefix%'`);
+    /// `None` loads the whole (capped) schema list.
+    pub fn list_schema_objects(
+        &self,
+        schema: &str,
+        prefix: Option<&str>,
+    ) -> anyhow::Result<Vec<MetaObject>> {
+        let cap = crate::db::metadata::max_objects_per_schema();
+        let mut sql = String::from(
+            "SELECT * FROM (SELECT OBJECT_NAME, OBJECT_TYPE FROM ALL_OBJECTS \
                    WHERE OWNER = :1 \
                    AND OBJECT_TYPE IN ('TABLE','VIEW','MATERIALIZED VIEW','SYNONYM', \
                    'SEQUENCE','PROCEDURE','FUNCTION','PACKAGE','TYPE') \
-                   AND OBJECT_NAME NOT LIKE 'BIN$%' \
-                   ORDER BY OBJECT_NAME) WHERE ROWNUM <= 20000";
+                   AND OBJECT_NAME NOT LIKE 'BIN$%'",
+        );
+        // Upper-case comparison: unquoted Oracle identifiers (and what the
+        // user typed) fold to upper, so `em` still matches `EMP`.
+        let pattern = prefix.map(|p| format!("{}%", escape_like_pattern(&p.to_uppercase())));
+        if pattern.is_some() {
+            sql.push_str(" AND UPPER(OBJECT_NAME) LIKE UPPER(:2) ESCAPE '\\'");
+        }
+        sql.push_str(&format!(" ORDER BY OBJECT_NAME) WHERE ROWNUM <= {}", cap));
         let mut stmt = self
             .conn
-            .statement(sql)
+            .statement(&sql)
             .build()
             .map_err(|e| anyhow::anyhow!("{}", e))?;
         let owner = schema.to_string();
-        let rows = stmt
-            .query(&[&owner])
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        let rows = match &pattern {
+            Some(pat) => {
+                use oracle::sql_type::ToSql;
+                let params: Vec<&dyn ToSql> = vec![&owner, pat];
+                stmt.query(&params)
+                    .map_err(|e| anyhow::anyhow!("{}", e))?
+            }
+            None => stmt.query(&[&owner]).map_err(|e| anyhow::anyhow!("{}", e))?,
+        };
         let mut out = Vec::new();
         for row_result in rows {
             let row = row_result.map_err(|e| anyhow::anyhow!("{}", e))?;
@@ -2213,6 +2241,21 @@ impl OracleConnection {
 }
 
 /// Quote an Oracle identifier only when it isn't a plain uppercase SQL identifier.
+/// Escape user text for use inside a SQL `LIKE '...%'` prefix match
+/// (`ESCAPE '\'`): backslash, `%` and `_` become literals so a typed table
+/// name can never widen into a wildcard scan.
+pub(crate) fn escape_like_pattern(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Quote an Oracle identifier only when it isn't a plain uppercase SQL identifier.
 pub(crate) fn ora_ident(name: &str) -> String {
     let plain = name
         .chars()
@@ -2328,8 +2371,12 @@ impl DbConnection for OracleConnection {
     fn current_schema(&self) -> anyhow::Result<String> {
         OracleConnection::current_schema(self)
     }
-    fn list_schema_objects(&self, schema: &str) -> anyhow::Result<Vec<MetaObject>> {
-        OracleConnection::list_schema_objects(self, schema)
+    fn list_schema_objects(
+        &self,
+        schema: &str,
+        prefix: Option<&str>,
+    ) -> anyhow::Result<Vec<MetaObject>> {
+        OracleConnection::list_schema_objects(self, schema, prefix)
     }
     fn table_columns_batch(
         &self,
@@ -2412,6 +2459,12 @@ mod tests {
         let (sel, skip) = oracle_paged_sql("SELECT rn FROM t;", 20, 10);
         assert!(sel.contains("ROWNUM AS FROG_RN__"));
         assert_eq!(skip, Some("FROG_RN__"));
+    }
+
+    #[test]
+    fn like_prefix_escapes_wildcards() {
+        assert_eq!(escape_like_pattern("emp"), "emp");
+        assert_eq!(escape_like_pattern("a%b_c\\d"), "a\\%b\\_c\\\\d");
     }
 
     #[test]
