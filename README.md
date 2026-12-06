@@ -24,7 +24,7 @@ Meet 'Frog' - A terminal-based Oracle + Postgres database client written in Rust
 - **(experimental) sqlplus-style scripting** — run a `.sql` file with `@file.sql`; support nested includes with `@@rel/path.sql`.
 - **`.env` support** — connection settings are also read from a `.env` file in the working directory (real environment variables take priority).
 
-![Demo GIF](multimedia/demo.gif)
+![Demo GIF](multimedia/tour.gif)
 
 ## Install
 
