@@ -173,7 +173,7 @@ All connection parameters can be supplied via CLI flags, environment variables, 
 | `--db-type` | `FROG_DB_TYPE` | `oracle` (default) or `postgres` (`pg`/`postgresql` accepted) |
 | `-c`, `--connection` | `FROG_CONNECTION` | Named entry from `config.yml` `connections[]` |
 | `-f`, `--config` | `FROG_CONFIG` | Config file path (default `~/.config/frog/config.yml`) |
-| `--max-rows` | `FROG_MAX_ROWS` | Maximum rows held in the result viewer (default `10000`) |
+| `--max-rows` | `FROG_MAX_ROWS` | Maximum rows held in the result viewer (default `1000`) |
 | `-n`, `--no-autocommit` | `FROG_NO_AUTOCOMMIT` | Start with autocommit off |
 | `--session-refresh-secs` | `FROG_SESSION_REFRESH_SECS` | F2 auto-refresh interval in seconds (default `60`, `0` = manual only) |
 | `-h`, `--help` / `-V`, `--version` | | Usage / version |
@@ -488,7 +488,7 @@ connections:
     database: myapp   # 'service:' works as an alias when 'database:' is omitted
     user: scott
 defaults:
-  max_rows: 10000
+  max_rows: 1000
   autocommit: true
   max_history: 1000
   session_refresh_secs: 60  # F2 auto-refresh interval, seconds; 0 = manual (R) only
@@ -508,7 +508,7 @@ plug in a custom clipboard bridge.
 
 ## Backend notes
 
-- **Pagination**: Oracle pages with `ROWNUM`/`OFFSET … FETCH`, Postgres with `LIMIT`/`OFFSET`. The result viewer and F12 previews append the next page automatically when you scroll near the end; `Ctrl+F` fetches one explicitly (20 rows per preview page, `page_size` for query results). The viewer keeps at most `--max-rows` rows (default `10000`).
+- **Pagination**: Oracle pages with `ROWNUM`/`OFFSET … FETCH`, Postgres with `LIMIT`/`OFFSET` (each page capped at 500 rows on the wire). The result viewer and F12 previews append the next page automatically when you scroll near the end; `Ctrl+F` fetches one explicitly (20 rows per preview page, `page_size` for query results). The first fetched page doubles as the initial display — no extra `COUNT(*)` or re-execution. The viewer keeps at most `--max-rows` rows (default `1000`; raise with `--max-rows`/`FROG_MAX_ROWS`). F12 previews project known columns explicitly and truncate CLOB/TEXT payloads to 1k per value.
 - **Session browser (F2)**: Oracle reads `v$session` (SQL text via `v$sql`), Postgres reads `pg_stat_activity`. `↑`/`↓` picks a row, its SQL loads automatically in the background (arrow keys never block, even over slow links), `Enter` runs `EXPLAIN` (`EXPLAIN PLAN` + `DBMS_XPLAN` on Oracle, plain `EXPLAIN` — never `ANALYZE` — on Postgres), `r` reloads the SQL, `R`/`F5` refreshes the list, `a` toggles the ACTIVE-only filter, `s` cycles the sort column, `S` toggles sort direction. `Tab` focuses List/SQL/Plan; `F11` zooms the focused pane, `Alt+↑`/`↓` grows/shrinks it, and `↑`/`↓`/`PgUp`/`PgDn`/`Home`/`End` scroll the focused SQL or plan pane (`←`/`→` scroll the plan sideways; the wheel scrolls the pane under the mouse). Auto-refresh interval (default 60s) via `--session-refresh-secs` / `FROG_SESSION_REFRESH_SECS` (`FROG_SESSION_REFRESH` alias) / `.env` (same) / `config.yml` `defaults.session_refresh_secs` (`session_refresh` alias); `0` disables auto-refresh.
 - **F2 privileges (Oracle)**: the browser needs dictionary access. If F2 shows an error about it, ask your DBA for e.g.:
   ```sql

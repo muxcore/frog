@@ -530,6 +530,11 @@ impl PgConnection {
         ) {
             return self.run_query(sql, page_size);
         }
+        // Cap the wire budget per round trip; the caller pages for the rest.
+        // No COUNT(*) is issued — the first page doubles as the initial
+        // display and `truncated` (via a +1 look-ahead row) says whether
+        // another page exists.
+        let page_size = crate::db::connection::clamp_page_size(page_size);
         let start = std::time::Instant::now();
         let inner_sql = sql.trim().trim_end_matches(';').trim();
         let paged_sql = format!(
@@ -1649,7 +1654,7 @@ impl PgConnection {
                    FROM pg_catalog.pg_proc p \
                    JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
                    WHERE n.nspname = $1 \
-                 ) q ORDER BY 1 LIMIT 20000",
+                 ) q ORDER BY 1 LIMIT 5000",
             )
             .map_err(|e| anyhow::anyhow!("{}", verbose_pg_error(&e)))?;
         let rows = client
@@ -1695,7 +1700,7 @@ impl PgConnection {
                  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
                  JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid \
                  WHERE a.attnum > 0 AND NOT a.attisdropped \
-                 ORDER BY t.ord, a.attnum LIMIT 20000",
+                 ORDER BY t.ord, a.attnum LIMIT 5000",
             )
             .map_err(|e| anyhow::anyhow!("{}", verbose_pg_error(&e)))?;
         let keys: Vec<String> = refs.iter().map(pg_regclass_arg).collect();
@@ -1799,6 +1804,35 @@ pub(crate) fn pg_relation_select(schema: &str, table: &str) -> String {
         pg_quote_ident(schema),
         pg_quote_ident(table)
     )
+}
+
+/// Diet preview SELECT for Postgres: explicit column list when the explorer
+/// already knows the columns, with unbounded TEXT/JSON/XML payloads
+/// truncated to 1k per value (`LEFT(col::text, 1000)`) so one wide row can't
+/// dominate the page. Falls back to `SELECT *` when columns aren't loaded
+/// yet (first visit).
+pub(crate) fn pg_preview_select(
+    schema: &str,
+    table: &str,
+    columns: Option<&[ColumnInfo]>,
+) -> String {
+    let base = format!("{}.{}", pg_quote_ident(schema), pg_quote_ident(table));
+    let Some(cols) = columns.filter(|c| !c.is_empty()) else {
+        return pg_relation_select(schema, table);
+    };
+    let list: Vec<String> = cols
+        .iter()
+        .map(|c| {
+            let q = pg_quote_ident(&c.name);
+            let t = c.data_type.to_ascii_uppercase();
+            if t.contains("TEXT") || t.contains("JSON") || t.contains("XML") {
+                format!("LEFT({}::text, 1000) AS {}", q, q)
+            } else {
+                q
+            }
+        })
+        .collect();
+    format!("SELECT {} FROM {}", list.join(", "), base)
 }
 
 /// Build the `EXPLAIN <sql>` statement (pure, testable).

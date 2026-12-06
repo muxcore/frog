@@ -19,8 +19,9 @@ use std::time::{Duration, Instant};
 pub const METADATA_TTL: Duration = Duration::from_secs(600);
 
 /// Hard caps: a huge schema must degrade to lazy mode, never hang or exhaust
-/// memory. Object lists are capped per schema in the query itself too.
-pub const MAX_OBJECTS_PER_SCHEMA: usize = 20_000;
+/// memory. Object lists are capped per schema in the query itself too (LIMIT
+/// pushdown — the server never sends more than this).
+pub const MAX_OBJECTS_PER_SCHEMA: usize = 5_000;
 pub const MAX_CACHED_COLUMNS: usize = 100_000;
 
 /// Normalize an identifier for cache keys and matching.

@@ -2225,7 +2225,9 @@ impl SessionManager {
             max_history: 1000,
             max_results_per_session: 200,
             autocommit: true,
-            max_rows: 10000,
+            // Wire diet default: 1000 rows total per query (was 10000).
+            // The CLI `--max-rows` / FROG_MAX_ROWS flag still raises it.
+            max_rows: 1000,
             null_display: "(NULL)".into(),
             session_refresh_secs: 60,
         }
@@ -2726,7 +2728,11 @@ impl SessionManager {
         let id = self.sessions[idx].id;
         let conn_map = self.conn_map.clone();
         let result_tx = self.result_tx.clone();
-        let page_size = self.sessions[idx].page_size;
+        // First page doubles as the initial display: no COUNT(*) or
+        // re-execution to size the result — the +1 look-ahead row in the
+        // driver sets `truncated`, and Ctrl+F / auto-paging fetches the rest.
+        // The page itself is clamped so one round trip stays small on the wire.
+        let page_size = crate::db::connection::clamp_page_size(self.sessions[idx].page_size);
         let initial_limit = if self.max_rows > 0 {
             page_size.min(self.max_rows)
         } else {
@@ -2845,6 +2851,9 @@ impl SessionManager {
 
     /// Fetch the next page of results for the last SELECT query.
     /// New rows are appended to the last QueryRow in session.results.
+    /// The stored first page is reused (no re-execution from offset 0) and no
+    /// COUNT(*) is issued: `truncated` on the last page says whether more
+    /// rows may exist.
     pub fn fetch_next_page(&mut self) {
         let idx = self.active_idx;
         // Never overlap a page fetch with another page or a running query.
@@ -2877,11 +2886,14 @@ impl SessionManager {
             self.sessions[idx].pending_query = false;
             return;
         }
-        let allowed = if self.max_rows > 0 {
-            // current_offset < max_rows is guaranteed by the check above.
-            (self.max_rows - current_offset).min(page_size)
-        } else {
-            page_size
+        let allowed = {
+            let page = crate::db::connection::clamp_page_size(page_size);
+            if self.max_rows > 0 {
+                // current_offset < max_rows is guaranteed by the check above.
+                (self.max_rows - current_offset).min(page)
+            } else {
+                page
+            }
         };
 
         let seq = self.next_job_seq(idx);
@@ -4994,20 +5006,26 @@ impl SessionManager {
     /// by `execute_query_paged`), or None when it has no row preview
     /// (indexes; Oracle sequences use a properties query instead — see the
     /// SEQUENCE arm). Pure and unit-tested.
-    fn explorer_preview_sql(
+    ///
+    /// When the explorer already knows the columns, pass them: the query
+    /// projects an explicit column list and truncates CLOB/TEXT payloads to
+    /// 1k per value instead of pulling full LOBs over the wire. `None`
+    /// falls back to `SELECT *` (first visit, columns not loaded yet).
+    fn explorer_preview_sql_diet(
         db_type: DbType,
         schema: &str,
         name: &str,
         kind: &str,
+        columns: Option<&[ColumnInfo]>,
     ) -> Option<String> {
         match kind {
             "TABLE" | "VIEW" | "MVIEW" | "FOREIGN TABLE" => Some(match db_type {
-                DbType::Oracle => format!(
-                    "SELECT * FROM {}.{}",
-                    crate::db::connection::ora_ident(schema),
-                    crate::db::connection::ora_ident(name)
+                DbType::Oracle => crate::db::connection::oracle_preview_select(
+                    schema, name, columns,
                 ),
-                DbType::Postgres => crate::db::postgres::pg_relation_select(schema, name),
+                DbType::Postgres => {
+                    crate::db::postgres::pg_preview_select(schema, name, columns)
+                }
             }),
             // Sequences have no table data: show live properties instead.
             // (NEXTVAL would advance the sequence — never preview that way.)
@@ -5019,7 +5037,11 @@ impl SessionManager {
                     schema.replace('\'', "''"),
                     name.replace('\'', "''")
                 ),
-                DbType::Postgres => crate::db::postgres::pg_relation_select(schema, name),
+                // Postgres sequences expose one row via the sequence relation;
+                // the diet still applies once columns are known.
+                DbType::Postgres => {
+                    crate::db::postgres::pg_preview_select(schema, name, columns)
+                }
             }),
             _ => None,
         }
@@ -5157,7 +5179,17 @@ impl SessionManager {
             Some(s) => s.name.clone(),
             None => return,
         };
-        let sql = match Self::explorer_preview_sql(db_type, &schema, &obj.name, &obj.kind) {
+        // Diet: when the column list is already cached (loaded alongside the
+        // tree node), project explicit columns and truncate CLOB/TEXT
+        // payloads to 1k per value instead of SELECT *-ing full LOBs.
+        // First visit (no columns yet) falls back to SELECT * for the page.
+        let sql = match Self::explorer_preview_sql_diet(
+            db_type,
+            &schema,
+            &obj.name,
+            &obj.kind,
+            obj.columns.as_deref(),
+        ) {
             Some(s) => s,
             None => return,
         };
@@ -5211,6 +5243,10 @@ impl SessionManager {
         });
     }
 
+    /// Load DDL/source for one explorer object in the background.
+    /// Stale-while-revalidate cache: an already-loaded `ddl` is never
+    /// refetched on cursor movement (only `d` / reload clears it), so
+    /// revisiting an object costs zero round trips.
     fn request_ddl(&mut self, sidx: usize, gidx: usize, tidx: usize) {
         let obj = match self.object_ref(sidx, gidx, tidx) {
             Some(o) => o.clone(),
@@ -5407,7 +5443,7 @@ impl SessionManager {
             self.sessions[idx].set_status("Not connected — press Ctrl+O to connect first");
             return false;
         }
-        self.start_ddl_load(target, SessionMode::Query);
+        self.start_ddl_load(target, SessionMode::Query, false);
         true
     }
 
@@ -5435,7 +5471,7 @@ impl SessionManager {
             name_quoted: true,
             kind_hint: Some(kind),
         };
-        self.start_ddl_load(target, SessionMode::DbExplorer);
+        self.start_ddl_load(target, SessionMode::DbExplorer, false);
         true
     }
 
@@ -5446,11 +5482,24 @@ impl SessionManager {
             return;
         };
         let ret = self.sessions[idx].ddl_return_mode.clone();
-        self.start_ddl_load(target, ret);
+        self.start_ddl_load(target, ret, true);
     }
 
-    fn start_ddl_load(&mut self, target: DdlTarget, return_mode: SessionMode) {
+    fn start_ddl_load(&mut self, target: DdlTarget, return_mode: SessionMode, force: bool) {
         let idx = self.active_idx;
+        // Stale-while-revalidate: reopening the same target reuses the cached
+        // DDL instead of hitting the database again. Explicit reload (`r`)
+        // passes `force` to bypass the cache.
+        if !force {
+            let sess = &mut self.sessions[idx];
+            if sess.ddl_target.as_ref() == Some(&target) && sess.ddl_object.is_some() {
+                sess.mode = SessionMode::ObjectDdl;
+                sess.ddl_loading = false;
+                sess.ddl_error = None;
+                sess.set_status("DDL from cache (press r to reload)");
+                return;
+            }
+        }
         let conn = self.active_connection();
         let (sid, req, exec_lock) = {
             let sess = &mut self.sessions[idx];
@@ -6012,25 +6061,97 @@ mod tests {
     #[test]
     fn explorer_preview_sql_per_kind() {
         // Row-bearing relations use a base SELECT; paging adds LIMIT/OFFSET.
-        let ora_tbl = SessionManager::explorer_preview_sql(DbType::Oracle, "SCOTT", "EMP", "TABLE");
+        // No cached columns yet -> SELECT * fallback.
+        let ora_tbl =
+            SessionManager::explorer_preview_sql_diet(DbType::Oracle, "SCOTT", "EMP", "TABLE", None);
         assert_eq!(ora_tbl.as_deref(), Some("SELECT * FROM SCOTT.EMP"));
-        let pg_tbl =
-            SessionManager::explorer_preview_sql(DbType::Postgres, "public", "emp", "MVIEW");
+        let pg_tbl = SessionManager::explorer_preview_sql_diet(
+            DbType::Postgres,
+            "public",
+            "emp",
+            "MVIEW",
+            None,
+        );
         assert_eq!(pg_tbl.as_deref(), Some("SELECT * FROM \"public\".\"emp\""));
         // Indexes have no row preview; code neither.
         assert_eq!(
-            SessionManager::explorer_preview_sql(DbType::Postgres, "public", "i", "INDEX"),
+            SessionManager::explorer_preview_sql_diet(
+                DbType::Postgres,
+                "public",
+                "i",
+                "INDEX",
+                None
+            ),
             None
         );
         assert_eq!(
-            SessionManager::explorer_preview_sql(DbType::Oracle, "SCOTT", "P", "PROCEDURE"),
+            SessionManager::explorer_preview_sql_diet(
+                DbType::Oracle,
+                "SCOTT",
+                "P",
+                "PROCEDURE",
+                None
+            ),
             None
         );
         // Sequences preview properties (never NEXTVAL).
-        let seq = SessionManager::explorer_preview_sql(DbType::Oracle, "SCOTT", "SEQ", "SEQUENCE")
-            .unwrap();
+        let seq =
+            SessionManager::explorer_preview_sql_diet(DbType::Oracle, "SCOTT", "SEQ", "SEQUENCE", None)
+                .unwrap();
         assert!(seq.contains("ALL_SEQUENCES"));
         assert!(!seq.contains("NEXTVAL"));
+    }
+
+    #[test]
+    fn explorer_preview_sql_diet_truncates_wide_columns() {
+        // Cached columns -> explicit list, wide payloads truncated to 1k.
+        let cols = vec![
+            ColumnInfo {
+                name: "ID".into(),
+                data_type: "NUMBER".into(),
+                nullable: false,
+            },
+            ColumnInfo {
+                name: "BODY".into(),
+                data_type: "CLOB".into(),
+                nullable: true,
+            },
+        ];
+        let ora = SessionManager::explorer_preview_sql_diet(
+            DbType::Oracle,
+            "SCOTT",
+            "DOCS",
+            "TABLE",
+            Some(&cols),
+        )
+        .unwrap();
+        assert!(ora.contains("ID"), "{}", ora);
+        assert!(ora.contains("DBMS_LOB.SUBSTR"), "{}", ora);
+        assert!(!ora.contains("SELECT *"), "{}", ora);
+
+        let pg_cols = vec![
+            ColumnInfo {
+                name: "id".into(),
+                data_type: "integer".into(),
+                nullable: false,
+            },
+            ColumnInfo {
+                name: "payload".into(),
+                data_type: "text".into(),
+                nullable: true,
+            },
+        ];
+        let pg = SessionManager::explorer_preview_sql_diet(
+            DbType::Postgres,
+            "public",
+            "events",
+            "TABLE",
+            Some(&pg_cols),
+        )
+        .unwrap();
+        assert!(pg.contains("\"id\""), "{}", pg);
+        assert!(pg.contains("LEFT("), "{}", pg);
+        assert!(!pg.contains("SELECT *"), "{}", pg);
     }
 
     #[test]
@@ -6695,12 +6816,18 @@ mod tests {
     #[test]
     fn explorer_preview_sql_quotes_mixed_case_oracle_identifiers() {
         assert_eq!(
-            SessionManager::explorer_preview_sql(DbType::Oracle, "SCOTT", "myTable", "TABLE")
-                .as_deref(),
+            SessionManager::explorer_preview_sql_diet(
+                DbType::Oracle,
+                "SCOTT",
+                "myTable",
+                "TABLE",
+                None
+            )
+            .as_deref(),
             Some("SELECT * FROM SCOTT.\"myTable\"")
         );
         assert_eq!(
-            SessionManager::explorer_preview_sql(DbType::Oracle, "SCOTT", "EMP", "TABLE")
+            SessionManager::explorer_preview_sql_diet(DbType::Oracle, "SCOTT", "EMP", "TABLE", None)
                 .as_deref(),
             Some("SELECT * FROM SCOTT.EMP")
         );

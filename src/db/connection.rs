@@ -7,6 +7,50 @@ use oracle::Connection;
 use std::str::FromStr;
 use std::sync::Arc;
 
+/// Hard ceiling for any single page fetch (query paging + F12 previews).
+/// Sessions default to `page_size = 100`; the clamp only bites if a larger
+/// size is ever configured — it keeps one page from pulling megabytes over
+/// the wire. Raise the CLI `--max-rows` flag to raise the *total* cap.
+pub const MAX_PAGE_SIZE: usize = 500;
+
+/// Clamp a requested page size into `1..=MAX_PAGE_SIZE` (defensive: page
+/// sizes currently come from fixed constants, but never trust a future
+/// caller with the wire budget).
+pub fn clamp_page_size(n: usize) -> usize {
+    n.clamp(1, MAX_PAGE_SIZE)
+}
+
+/// Diet preview SELECT for Oracle: explicit column list when the explorer
+/// already knows the columns, with CLOB/LONG/XML payloads truncated to 1k
+/// per value so one wide row can't dominate the page. Falls back to
+/// `SELECT *` when columns aren't loaded yet (first visit).
+pub fn oracle_preview_select(
+    schema: &str,
+    table: &str,
+    columns: Option<&[ColumnInfo]>,
+) -> String {
+    let base = format!("{}.{}", ora_ident(schema), ora_ident(table));
+    let Some(cols) = columns.filter(|c| !c.is_empty()) else {
+        return format!("SELECT * FROM {}", base);
+    };
+    let list: Vec<String> = cols
+        .iter()
+        .map(|c| {
+            let q = ora_ident(&c.name);
+            let t = c.data_type.to_ascii_uppercase();
+            if t.contains("CLOB") {
+                // DBMS_LOB.SUBSTR works on CLOB/NCLOB without materializing the LOB.
+                format!("DBMS_LOB.SUBSTR({}, 1000, 1) AS {}", q, q)
+            } else if t.contains("LONG") || t.contains("XMLTYPE") || t == "XML" {
+                format!("SUBSTR({}, 1, 1000) AS {}", q, q)
+            } else {
+                q
+            }
+        })
+        .collect();
+    format!("SELECT {} FROM {}", list.join(", "), base)
+}
+
 /// Which database backend a session talks to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -540,6 +584,11 @@ impl OracleConnection {
         if !is_paginatable_query_for(DbType::Oracle, sql) {
             return self.execute_query(sql, page_size);
         }
+        // Cap the wire budget per round trip; the caller pages for the rest.
+        // No COUNT(*) is issued to size the result — the first page doubles as
+        // the initial display and `truncated` (via a +1 look-ahead row) says
+        // whether another page exists.
+        let page_size = clamp_page_size(page_size);
         let start = std::time::Instant::now();
         let (paged_sql, skip_col) = oracle_paged_sql(sql, page_offset, page_size);
 
@@ -994,6 +1043,10 @@ impl OracleConnection {
         }
     }
 
+    /// Cap on ALL_SOURCE lines pulled per object (wire diet: 1000). The F12/F4
+    /// viewers page through this preview; re-open with `d`/F4 to re-fetch.
+    pub const ALL_SOURCE_MAX_LINES: usize = 1000;
+
     fn source_ddl(&self, schema: &str, name: &str, otype: &str) -> anyhow::Result<String> {
         let sql = "SELECT TEXT FROM ALL_SOURCE WHERE OWNER = :1 AND NAME = :2 \
                    AND TYPE = :3 ORDER BY LINE";
@@ -1018,8 +1071,8 @@ impl OracleConnection {
                 out.push('\n');
             }
             lines += 1;
-            if lines >= 10_000 {
-                out.push_str("-- ... truncated at 10000 lines ...\n");
+            if lines >= Self::ALL_SOURCE_MAX_LINES {
+                out.push_str("-- ... truncated at 1000 lines (preview cap; re-open to re-fetch) ...\n");
                 break;
             }
         }
@@ -1203,6 +1256,14 @@ impl OracleConnection {
         }
 
         let mut out = Vec::new();
+        // Batch all FK target lookups into ONE query (was N round trips).
+        let fk_targets = self.resolve_fk_targets_batch(
+            &list
+                .iter()
+                .filter(|c| c.ctype == "R")
+                .map(|c| (c.r_owner.clone(), c.r_con.clone()))
+                .collect::<Vec<_>>(),
+        );
         for c in list {
             let opt_name = if c.generated || c.name.starts_with("SYS_") {
                 None
@@ -1214,9 +1275,13 @@ impl OracleConnection {
                 "P" => format!("PRIMARY KEY ({})", cols_str),
                 "U" => format!("UNIQUE ({})", cols_str),
                 "R" => {
-                    let target = self
-                        .resolve_fk_target(&c.r_owner, &c.r_con)
-                        .unwrap_or_else(|| format!("{}.{}", c.r_owner, c.r_con));
+                    let key = (c.r_owner.clone(), c.r_con.clone());
+                    let target = fk_targets.get(&key).cloned().unwrap_or_else(|| {
+                        // Fallback to the single-row lookup (e.g. partially
+                        // visible dictionary) before giving up on the name.
+                        self.resolve_fk_target(&c.r_owner, &c.r_con)
+                            .unwrap_or_else(|| format!("{}.{}", c.r_owner, c.r_con))
+                    });
                     let on_del = match c.delete_rule.to_ascii_uppercase().as_str() {
                         "CASCADE" => " ON DELETE CASCADE",
                         "SET NULL" => " ON DELETE SET NULL",
@@ -1232,6 +1297,81 @@ impl OracleConnection {
             });
         }
         Ok((out, backing_indexes))
+    }
+
+    /// Resolve many FK `(owner, constraint)` pairs to `OWNER.TABLE (cols)`
+    /// with a single `ALL_CONS_COLUMNS` query (tuple-IN). Pairs with no
+    /// visible target are simply absent from the map.
+    fn resolve_fk_targets_batch(
+        &self,
+        pairs: &[(String, String)],
+    ) -> std::collections::HashMap<(String, String), String> {
+        use oracle::sql_type::ToSql;
+        let mut map = std::collections::HashMap::new();
+        // Distinct, non-empty pairs only.
+        let mut uniq: Vec<(String, String)> = Vec::new();
+        for (o, c) in pairs {
+            if o.is_empty() || c.is_empty() {
+                continue;
+            }
+            let key = (o.clone(), c.clone());
+            if !uniq.contains(&key) {
+                uniq.push(key);
+            }
+        }
+        if uniq.is_empty() {
+            return map;
+        }
+        // (OWNER, CONSTRAINT_NAME) IN ((:1,:2),(:3,:4),...) — one round trip.
+        let mut ph = Vec::with_capacity(uniq.len());
+        let mut owned: Vec<String> = Vec::with_capacity(uniq.len() * 2);
+        for (i, (o, c)) in uniq.iter().enumerate() {
+            ph.push(format!("(:{} , :{})", i * 2 + 1, i * 2 + 2));
+            owned.push(o.clone());
+            owned.push(c.clone());
+        }
+        let sql = format!(
+            "SELECT OWNER, CONSTRAINT_NAME, TABLE_NAME, COLUMN_NAME FROM ALL_CONS_COLUMNS \
+             WHERE (OWNER, CONSTRAINT_NAME) IN ({}) ORDER BY OWNER, CONSTRAINT_NAME, POSITION",
+            ph.join(",")
+        );
+        let stmt = self.conn.statement(&sql).build();
+        let mut stmt = match stmt {
+            Ok(s) => s,
+            Err(_) => return map,
+        };
+        let params: Vec<&dyn ToSql> = owned.iter().map(|s| s as &dyn ToSql).collect();
+        let rows = match stmt.query(&params) {
+            Ok(r) => r,
+            Err(_) => return map,
+        };
+        let mut tables: std::collections::HashMap<(String, String), String> =
+            std::collections::HashMap::new();
+        let mut cols: std::collections::HashMap<(String, String), Vec<String>> =
+            std::collections::HashMap::new();
+        for row in rows.flatten() {
+            let owner: String = row.get(0).unwrap_or_default();
+            let con: String = row.get(1).unwrap_or_default();
+            let tn: String = row.get(2).unwrap_or_default();
+            let cn: String = row.get(3).unwrap_or_default();
+            let key = (owner, con);
+            tables.entry(key.clone()).or_insert(tn);
+            if !cn.is_empty() {
+                cols.entry(key).or_default().push(ora_ident(&cn));
+            }
+        }
+        for ((owner, con), tname) in tables {
+            if tname.is_empty() {
+                continue;
+            }
+            let key = (owner.clone(), con.clone());
+            let col_list = cols.remove(&key).unwrap_or_default().join(", ");
+            map.insert(
+                key,
+                format!("{}.{} ({})", ora_ident(&owner), ora_ident(&tname), col_list),
+            );
+        }
+        map
     }
 
     fn resolve_fk_target(&self, r_owner: &str, r_con: &str) -> Option<String> {
@@ -1266,13 +1406,17 @@ impl OracleConnection {
         }
     }
 
+    /// All non-constraint indexes of a table as CREATE INDEX statements.
+    /// Batched: ONE header query + ONE columns query + ONE expressions query
+    /// for all indexes (was ~3 round trips *per* index via `index_ddl`).
     fn table_indexes_ddl(
         &self,
         owner: &str,
         table: &str,
         skip_names: &[String],
     ) -> anyhow::Result<Vec<String>> {
-        let sql = "SELECT OWNER, INDEX_NAME, GENERATED FROM ALL_INDEXES \
+        let sql = "SELECT OWNER, INDEX_NAME, UNIQUENESS, INDEX_TYPE, TABLESPACE_NAME, \
+                          TABLE_OWNER, TABLE_NAME FROM ALL_INDEXES \
                    WHERE TABLE_OWNER = :1 AND TABLE_NAME = :2 \
                      AND INDEX_TYPE != 'LOB' \
                    ORDER BY INDEX_NAME";
@@ -1284,68 +1428,239 @@ impl OracleConnection {
         let rows = stmt
             .query(&[&owner, &table])
             .map_err(|e| anyhow::anyhow!("{}", e))?;
-        let mut out = Vec::new();
+        struct IdxHead {
+            owner: String,
+            name: String,
+            unique: bool,
+            idx_type: String,
+            tbs: String,
+            towner: String,
+            tname: String,
+        }
+        let mut heads = Vec::new();
         for row_result in rows {
             let row = row_result.map_err(|e| anyhow::anyhow!("{}", e))?;
-            let iowner: String = row.get(0).unwrap_or_default();
             let iname: String = row.get(1).unwrap_or_default();
-            let generated: String = row.get(2).unwrap_or_default();
-            if skip_names.iter().any(|s| s == &iname) && generated.eq_ignore_ascii_case("Y") {
+            if iname.trim().is_empty() {
                 continue;
             }
+            // Backing indexes of PK/UNIQUE constraints are emitted inline as
+            // constraints — skip them here entirely.
             if skip_names.iter().any(|s| s == &iname) {
                 continue;
             }
-            if let Ok(ddl) = self.index_ddl(&iowner, &iname) {
-                out.push(ddl);
+            let uq: String = row.get(2).unwrap_or_default();
+            heads.push(IdxHead {
+                owner: row.get(0).unwrap_or_default(),
+                name: iname,
+                unique: uq.eq_ignore_ascii_case("UNIQUE"),
+                idx_type: row.get(3).unwrap_or_default(),
+                tbs: row.get(4).unwrap_or_default(),
+                towner: row.get(5).unwrap_or_default(),
+                tname: row.get(6).unwrap_or_default(),
+            });
+        }
+        if heads.is_empty() {
+            return Ok(Vec::new());
+        }
+        // ONE batched columns query for every index.
+        let col_map = self.batch_index_columns(
+            &heads
+                .iter()
+                .map(|h| (h.owner.clone(), h.name.clone()))
+                .collect::<Vec<_>>(),
+        );
+        // ONE batched expressions query, only when some index is function-based.
+        let needs_exprs = heads
+            .iter()
+            .any(|h| h.idx_type.to_ascii_uppercase().contains("FUNCTION"));
+        let expr_map = if needs_exprs {
+            self.batch_index_exprs(
+                &heads
+                    .iter()
+                    .map(|h| (h.owner.clone(), h.name.clone()))
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            std::collections::HashMap::new()
+        };
+        let mut out = Vec::new();
+        for h in &heads {
+            let key = (h.owner.clone(), h.name.clone());
+            let cols = col_map.get(&key).cloned().unwrap_or_default();
+            if cols.is_empty() {
+                continue;
             }
+            out.push(format_oracle_index_ddl(
+                &h.owner,
+                &h.name,
+                &h.towner,
+                &h.tname,
+                h.unique,
+                &h.idx_type,
+                &h.tbs,
+                &cols,
+                &expr_map,
+                &key,
+            ));
         }
         Ok(out)
     }
 
-    fn table_comments_ddl(&self, owner: &str, table: &str) -> anyhow::Result<Vec<String>> {
-        let mut out = Vec::new();
-        if let Ok(mut stmt) = self
-            .conn
-            .statement("SELECT COMMENTS FROM ALL_TAB_COMMENTS WHERE OWNER = :1 AND TABLE_NAME = :2")
-            .build()
-        {
-            if let Ok(rows) = stmt.query(&[&owner, &table]) {
-                for row in rows.flatten() {
-                    let c: String = row.get(0).unwrap_or_default();
-                    if !c.trim().is_empty() {
-                        out.push(format!(
-                            "COMMENT ON TABLE {}.{} IS '{}';",
-                            ora_ident(owner),
-                            ora_ident(table),
-                            c.replace('\'', "''")
-                        ));
+    /// Key columns for many `(index_owner, index_name)` pairs in ONE
+    /// `ALL_IND_COLUMNS` query. Map key: `(owner, name)`.
+    fn batch_index_columns(
+        &self,
+        pairs: &[(String, String)],
+    ) -> std::collections::HashMap<(String, String), Vec<ColumnInfo>> {
+        use oracle::sql_type::ToSql;
+        let mut map: std::collections::HashMap<(String, String), Vec<ColumnInfo>> =
+            std::collections::HashMap::new();
+        if pairs.is_empty() {
+            return map;
+        }
+        let mut ph = Vec::with_capacity(pairs.len());
+        let mut owned: Vec<String> = Vec::with_capacity(pairs.len() * 2);
+        for (i, (o, n)) in pairs.iter().enumerate() {
+            ph.push(format!("(:{} , :{})", i * 2 + 1, i * 2 + 2));
+            owned.push(o.clone());
+            owned.push(n.clone());
+        }
+        let sql = format!(
+            "SELECT INDEX_OWNER, INDEX_NAME, COLUMN_NAME, COLUMN_POSITION, DESCEND \
+             FROM ALL_IND_COLUMNS WHERE (INDEX_OWNER, INDEX_NAME) IN ({}) \
+             ORDER BY INDEX_OWNER, INDEX_NAME, COLUMN_POSITION",
+            ph.join(",")
+        );
+        let mut stmt = match self.conn.statement(&sql).build() {
+            Ok(s) => s,
+            Err(_) => return map,
+        };
+        let params: Vec<&dyn ToSql> = owned.iter().map(|s| s as &dyn ToSql).collect();
+        let rows = match stmt.query(&params) {
+            Ok(r) => r,
+            Err(_) => return map,
+        };
+        for row in rows.flatten() {
+            let owner: String = row.get(0).unwrap_or_default();
+            let iname: String = row.get(1).unwrap_or_default();
+            let name: String = row.get(2).unwrap_or_default();
+            let pos: i32 = row.get(3).unwrap_or(0);
+            let descend: String = row.get(4).unwrap_or_default();
+            if name.trim().is_empty() {
+                continue;
+            }
+            map.entry((owner, iname)).or_default().push(ColumnInfo {
+                name,
+                data_type: format!(
+                    "KEY #{}{}",
+                    pos,
+                    if descend.eq_ignore_ascii_case("DESC") {
+                        " DESC"
+                    } else {
+                        ""
                     }
-                }
+                ),
+                nullable: true,
+            });
+        }
+        // Cap per-index keys (matches the old single-query `list_index_columns` cap).
+        for cols in map.values_mut() {
+            cols.truncate(100);
+        }
+        map
+    }
+
+    /// Function-based index expressions for many pairs in ONE
+    /// `ALL_IND_EXPRESSIONS` query. Map key: `((owner, name), position)`.
+    fn batch_index_exprs(
+        &self,
+        pairs: &[(String, String)],
+    ) -> std::collections::HashMap<((String, String), usize), String> {
+        use oracle::sql_type::ToSql;
+        let mut map = std::collections::HashMap::new();
+        if pairs.is_empty() {
+            return map;
+        }
+        let mut ph = Vec::with_capacity(pairs.len());
+        let mut owned: Vec<String> = Vec::with_capacity(pairs.len() * 2);
+        for (i, (o, n)) in pairs.iter().enumerate() {
+            ph.push(format!("(:{} , :{})", i * 2 + 1, i * 2 + 2));
+            owned.push(o.clone());
+            owned.push(n.clone());
+        }
+        let sql = format!(
+            "SELECT INDEX_OWNER, INDEX_NAME, COLUMN_POSITION, COLUMN_EXPRESSION \
+             FROM ALL_IND_EXPRESSIONS WHERE (INDEX_OWNER, INDEX_NAME) IN ({})",
+            ph.join(",")
+        );
+        let mut stmt = match self.conn.statement(&sql).build() {
+            Ok(s) => s,
+            Err(_) => return map,
+        };
+        let params: Vec<&dyn ToSql> = owned.iter().map(|s| s as &dyn ToSql).collect();
+        let rows = match stmt.query(&params) {
+            Ok(r) => r,
+            Err(_) => return map,
+        };
+        for row in rows.flatten() {
+            let owner: String = row.get(0).unwrap_or_default();
+            let iname: String = row.get(1).unwrap_or_default();
+            let pos: i32 = row.get(2).unwrap_or(0);
+            let expr: String = row.get(3).unwrap_or_default();
+            if pos > 0 && !expr.trim().is_empty() {
+                map.insert(
+                    ((owner, iname), pos as usize),
+                    expr.trim().to_string(),
+                );
             }
         }
-        if let Ok(mut stmt) = self
-            .conn
-            .statement(
-                "SELECT COLUMN_NAME, COMMENTS FROM ALL_COL_COMMENTS \
-                 WHERE OWNER = :1 AND TABLE_NAME = :2 AND COMMENTS IS NOT NULL \
-                 ORDER BY COLUMN_NAME",
-            )
-            .build()
-        {
+        map
+    }
+
+    /// Table + column comments in ONE round trip (UNION ALL) instead of two.
+    fn table_comments_ddl(&self, owner: &str, table: &str) -> anyhow::Result<Vec<String>> {
+        let mut out = Vec::new();
+        // Single round trip: row 'T' carries the table comment, rows 'C' the
+        // column comments (NULL column name for the table row).
+        let sql = "SELECT 'T', NULL, COMMENTS FROM ALL_TAB_COMMENTS \
+                   WHERE OWNER = :1 AND TABLE_NAME = :2 \
+                   UNION ALL \
+                   SELECT 'C', COLUMN_NAME, COMMENTS FROM ALL_COL_COMMENTS \
+                   WHERE OWNER = :1 AND TABLE_NAME = :2 AND COMMENTS IS NOT NULL";
+        if let Ok(mut stmt) = self.conn.statement(sql).build() {
             if let Ok(rows) = stmt.query(&[&owner, &table]) {
+                let mut col_comments: Vec<(String, String)> = Vec::new();
                 for row in rows.flatten() {
-                    let col: String = row.get(0).unwrap_or_default();
-                    let c: String = row.get(1).unwrap_or_default();
-                    if !col.trim().is_empty() && !c.trim().is_empty() {
-                        out.push(format!(
-                            "COMMENT ON COLUMN {}.{}.{} IS '{}';",
-                            ora_ident(owner),
-                            ora_ident(table),
-                            ora_ident(&col),
-                            c.replace('\'', "''")
-                        ));
+                    let kind: String = row.get(0).unwrap_or_default();
+                    if kind == "T" {
+                        let c: String = row.get(2).unwrap_or_default();
+                        if !c.trim().is_empty() {
+                            out.push(format!(
+                                "COMMENT ON TABLE {}.{} IS '{}';",
+                                ora_ident(owner),
+                                ora_ident(table),
+                                c.replace('\'', "''")
+                            ));
+                        }
+                    } else {
+                        let col: String = row.get(1).unwrap_or_default();
+                        let c: String = row.get(2).unwrap_or_default();
+                        if !col.trim().is_empty() && !c.trim().is_empty() {
+                            col_comments.push((col, c));
+                        }
                     }
+                }
+                // Deterministic order: table comment first, then columns by name.
+                col_comments.sort_by(|a, b| a.0.cmp(&b.0));
+                for (col, c) in col_comments {
+                    out.push(format!(
+                        "COMMENT ON COLUMN {}.{}.{} IS '{}';",
+                        ora_ident(owner),
+                        ora_ident(table),
+                        ora_ident(&col),
+                        c.replace('\'', "''")
+                    ));
                 }
             }
         }
@@ -1460,14 +1775,16 @@ impl OracleConnection {
         Err(anyhow::anyhow!("CURRENT_SCHEMA is not visible"))
     }
 
-    /// Completion: all object names of one schema in one query.
+    /// Completion: all object names of one schema in one query, capped at
+    /// 5000 rows (LIMIT pushdown: the cap lives in the SQL, not in a
+    /// post-fetch truncate, so the server never sends more).
     pub fn list_schema_objects(&self, schema: &str) -> anyhow::Result<Vec<MetaObject>> {
         let sql = "SELECT * FROM (SELECT OBJECT_NAME, OBJECT_TYPE FROM ALL_OBJECTS \
                    WHERE OWNER = :1 \
                    AND OBJECT_TYPE IN ('TABLE','VIEW','MATERIALIZED VIEW','SYNONYM', \
                    'SEQUENCE','PROCEDURE','FUNCTION','PACKAGE','TYPE') \
                    AND OBJECT_NAME NOT LIKE 'BIN$%' \
-                   ORDER BY OBJECT_NAME) WHERE ROWNUM <= 20000";
+                   ORDER BY OBJECT_NAME) WHERE ROWNUM <= 5000";
         let mut stmt = self
             .conn
             .statement(sql)
@@ -1538,7 +1855,7 @@ impl OracleConnection {
                     format!(
                         "SELECT * FROM (SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, NULLABLE, \
                          COLUMN_ID FROM USER_TAB_COLUMNS WHERE TABLE_NAME IN ({}) \
-                         ORDER BY TABLE_NAME, COLUMN_ID) WHERE ROWNUM <= 20000",
+                         ORDER BY TABLE_NAME, COLUMN_ID) WHERE ROWNUM <= 5000",
                         placeholders.join(",")
                     ),
                     false,
@@ -1550,7 +1867,7 @@ impl OracleConnection {
                     format!(
                         "SELECT * FROM (SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, NULLABLE, \
                          COLUMN_ID FROM ALL_TAB_COLUMNS WHERE OWNER = :1 AND TABLE_NAME IN ({}) \
-                         ORDER BY TABLE_NAME, COLUMN_ID) WHERE ROWNUM <= 20000",
+                         ORDER BY TABLE_NAME, COLUMN_ID) WHERE ROWNUM <= 5000",
                         placeholders.join(",")
                     ),
                     true,
@@ -1643,7 +1960,8 @@ impl OracleConnection {
         }
 
         // Function-based index expressions (SYS_NC...$ synthetic column names).
-        let mut exprs: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
+        let mut exprs: std::collections::HashMap<((String, String), usize), String> =
+            std::collections::HashMap::new();
         if idx_type.to_ascii_uppercase().contains("FUNCTION") {
             if let Ok(mut estmt) = self
                 .conn
@@ -1658,49 +1976,27 @@ impl OracleConnection {
                         let pos: i32 = erow.get(0).unwrap_or(0);
                         let expr: String = erow.get(1).unwrap_or_default();
                         if pos > 0 && !expr.trim().is_empty() {
-                            exprs.insert(pos as usize, expr.trim().to_string());
+                            exprs.insert(
+                                ((owned.clone(), iname.clone()), pos as usize),
+                                expr.trim().to_string(),
+                            );
                         }
                     }
                 }
             }
         }
 
-        let keys: Vec<String> = cols
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let base = exprs
-                    .get(&(i + 1))
-                    .cloned()
-                    .unwrap_or_else(|| ora_ident(&c.name));
-                if c.data_type.ends_with(" DESC") {
-                    format!("{} DESC", base)
-                } else {
-                    base
-                }
-            })
-            .collect();
-        let modifier = if unique {
-            "UNIQUE "
-        } else if idx_type.to_ascii_uppercase().contains("BITMAP") {
-            "BITMAP "
-        } else {
-            ""
-        };
-        let tbs_clause = if tbs.trim().is_empty() {
-            String::new()
-        } else {
-            format!(" TABLESPACE {}", ora_ident(tbs.trim()))
-        };
-        Ok(format!(
-            "CREATE {}INDEX {}.{} ON {}.{} ({}){};",
-            modifier,
-            ora_ident(&owned),
-            ora_ident(&iname),
-            ora_ident(&towner),
-            ora_ident(&tname),
-            keys.join(", "),
-            tbs_clause
+        Ok(format_oracle_index_ddl(
+            &owned,
+            &iname,
+            &towner,
+            &tname,
+            unique,
+            &idx_type,
+            &tbs,
+            &cols,
+            &exprs,
+            &(owned.clone(), iname.clone()),
         ))
     }
 
@@ -2226,6 +2522,62 @@ pub(crate) fn ora_ident(name: &str) -> String {
     } else {
         format!("\"{}\"", name.replace('"', "\"\""))
     }
+}
+
+/// Render one `CREATE INDEX` from already-fetched parts (shared by the
+/// single-object `index_ddl` and the batched `table_indexes_ddl`, so both
+/// emit identical DDL). `exprs` maps `((owner, name), 1-based position)` to a
+/// function-based key expression; `key` selects this index's entries.
+#[allow(clippy::too_many_arguments)]
+fn format_oracle_index_ddl(
+    owned: &str,
+    iname: &str,
+    towner: &str,
+    tname: &str,
+    unique: bool,
+    idx_type: &str,
+    tbs: &str,
+    cols: &[ColumnInfo],
+    exprs: &std::collections::HashMap<((String, String), usize), String>,
+    key: &(String, String),
+) -> String {
+    let keys: Vec<String> = cols
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let base = exprs
+                .get(&(key.clone(), i + 1))
+                .cloned()
+                .unwrap_or_else(|| ora_ident(&c.name));
+            if c.data_type.ends_with(" DESC") {
+                format!("{} DESC", base)
+            } else {
+                base
+            }
+        })
+        .collect();
+    let modifier = if unique {
+        "UNIQUE "
+    } else if idx_type.to_ascii_uppercase().contains("BITMAP") {
+        "BITMAP "
+    } else {
+        ""
+    };
+    let tbs_clause = if tbs.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" TABLESPACE {}", ora_ident(tbs.trim()))
+    };
+    format!(
+        "CREATE {}INDEX {}.{} ON {}.{} ({}){};",
+        modifier,
+        ora_ident(owned),
+        ora_ident(iname),
+        ora_ident(towner),
+        ora_ident(tname),
+        keys.join(", "),
+        tbs_clause
+    )
 }
 
 /// Build the paged Oracle SQL and optional helper column to strip from output.

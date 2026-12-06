@@ -500,7 +500,7 @@ completion:
   ttl_secs: 600
   include_public_synonyms: false
   dedicated_metadata_connection: false
-  max_objects_per_schema: 20000
+  max_objects_per_schema: 5000
   max_columns: 100000
   preserve_case: true      # lowercase prefix -> lowercase insert
 ```
