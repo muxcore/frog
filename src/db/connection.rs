@@ -174,6 +174,13 @@ pub trait DbConnection: Send + Sync {
     /// (TOAD-style session browser detail). Errors when the session is idle
     /// or its SQL text is not visible to us.
     fn session_sql(&self, info: &DbSessionInfo) -> anyhow::Result<String>;
+    /// Capped (~1KB) preview of the highlighted row's SQL for the F2 list
+    /// pane. Defaults to the full fetch; backends override with a
+    /// SUBSTR/LEFT query so arrow-key preloads never pull CLOBs/full
+    /// query text over the wire. Full text stays on demand (`Enter`/detail).
+    fn session_sql_preview(&self, info: &DbSessionInfo) -> anyhow::Result<String> {
+        self.session_sql(info)
+    }
     /// Explain plan for an arbitrary SQL statement, as a displayable result.
     fn explain_plan(&self, sql: &str, max_rows: usize) -> QueryRow;
     /// F12 DB explorer: schemas/users visible to us (capped for big DBs).
@@ -676,6 +683,43 @@ impl OracleConnection {
         }
 
         Ok(sessions)
+    }
+
+    /// Capped preview for F2 arrow-key preloads: VARCHAR only, no CLOB.
+    /// Full text stays in [`OracleConnection::session_sql_text`] (on demand).
+    pub fn session_sql_preview_text(&self, info: &DbSessionInfo) -> anyhow::Result<String> {
+        let id = info.sql_id.trim();
+        if id.is_empty() {
+            return Err(anyhow::anyhow!(
+                "session {}/{} has no current SQL (idle)",
+                info.sid,
+                info.serial
+            ));
+        }
+        if !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err(anyhow::anyhow!("unexpected SQL_ID value"));
+        }
+        let sql = format!(
+            "SELECT SUBSTR(SQL_TEXT, 1, 1000) AS SQL_PREVIEW FROM V$SQL WHERE SQL_ID = '{}' AND ROWNUM = 1",
+            id
+        );
+        let mut stmt = self
+            .conn
+            .statement(&sql)
+            .build()
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        let rows = stmt.query(&[]).map_err(|e| anyhow::anyhow!("{}", e))?;
+        for row_result in rows {
+            let row = row_result.map_err(|e| anyhow::anyhow!("{}", e))?;
+            let short: Option<String> = row.get("SQL_PREVIEW").unwrap_or(None);
+            if let Some(t) = short.filter(|t| !t.trim().is_empty()) {
+                return Ok(t);
+            }
+        }
+        Err(anyhow::anyhow!(
+            "SQL text for SQL_ID '{}' not found in V$SQL (aged out or no access)",
+            id
+        ))
     }
 
     /// Full SQL text for a session entry, resolved through `V$SQL` by SQL_ID.
@@ -2295,6 +2339,12 @@ impl DbConnection for OracleConnection {
     }
     fn session_sql(&self, info: &DbSessionInfo) -> anyhow::Result<String> {
         self.session_sql_text(info)
+    }
+    fn session_sql_preview(&self, info: &DbSessionInfo) -> anyhow::Result<String> {
+        // Prefer the capped VARCHAR fetch; fall back to full on any error
+        // so a preview failure never blanks the pane when full would work.
+        self.session_sql_preview_text(info)
+            .or_else(|_| self.session_sql_text(info))
     }
     fn explain_plan(&self, sql: &str, max_rows: usize) -> QueryRow {
         self.explain_plan_for(sql, max_rows)

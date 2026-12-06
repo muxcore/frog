@@ -581,6 +581,35 @@ impl PgConnection {
         }
     }
 
+    /// Capped (~n chars) per-backend query head for F2 preloads.
+    fn fetch_backend_query_capped(&self, pid: i32, cap: usize) -> anyhow::Result<String> {
+        let cap = cap.clamp(40, 4000) as i32;
+        let mut client = self
+            .client
+            .lock()
+            .map_err(|e| anyhow::anyhow!("connection locked: {}", e))?;
+        let stmt = client
+            .prepare("SELECT LEFT(COALESCE(query, ''), $2) FROM pg_stat_activity WHERE pid = $1")
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        let rows = client
+            .query(&stmt, &[&pid, &cap])
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        match rows.into_iter().next() {
+            Some(row) => {
+                let q: String = row.try_get(0).unwrap_or_default();
+                if q.trim().is_empty() {
+                    Err(anyhow::anyhow!(
+                        "backend {} has no current query (idle)",
+                        pid
+                    ))
+                } else {
+                    Ok(q)
+                }
+            }
+            None => Err(anyhow::anyhow!("backend {} is gone", pid)),
+        }
+    }
+
     fn run_explain(&self, sql: &str, max_rows: usize) -> QueryRow {
         let start = std::time::Instant::now();
         let elapsed = || start.elapsed().as_millis() as u64;
@@ -1832,8 +1861,11 @@ impl DbConnection for PgConnection {
         Ok(())
     }
     fn query_sessions(&self) -> anyhow::Result<Vec<DbSessionInfo>> {
+        // Diet list query: only the columns the F2 table shows, plus a
+        // 40-char query head for the SQL_ID slot. The full query text is
+        // NEVER fetched here (per-row `session_sql` pulls it on demand).
         let sql = "SELECT pid, usename, COALESCE(state,''), COALESCE(client_addr::text,''), \
-                   COALESCE(application_name,''), COALESCE(NULLIF(query,''),''), \
+                   COALESCE(application_name,''), LEFT(COALESCE(NULLIF(query,''),''), 40), \
                    backend_start::text \
                    FROM pg_stat_activity WHERE datname = current_database() \
                    AND pid <> pg_backend_pid() ORDER BY backend_start DESC";
@@ -1852,9 +1884,10 @@ impl DbConnection for PgConnection {
             let state: String = row.try_get(2).unwrap_or_default();
             let client_addr: String = row.try_get(3).unwrap_or_default();
             let app: String = row.try_get(4).unwrap_or_default();
-            let query: String = row.try_get(5).unwrap_or_default();
+            let query_head: String = row.try_get(5).unwrap_or_default();
             let started: String = row.try_get(6).unwrap_or_default();
-            let short_query: String = query.replace('\n', " ").chars().take(40).collect();
+            // Already capped server-side via LEFT(...,40); just flatten.
+            let short_query: String = query_head.replace('\n', " ");
             out.push(DbSessionInfo {
                 sid: pid,
                 serial: 0,
@@ -1870,6 +1903,9 @@ impl DbConnection for PgConnection {
     }
     fn session_sql(&self, info: &DbSessionInfo) -> anyhow::Result<String> {
         self.fetch_backend_query(info.sid)
+    }
+    fn session_sql_preview(&self, info: &DbSessionInfo) -> anyhow::Result<String> {
+        self.fetch_backend_query_capped(info.sid, 1000)
     }
     fn explain_plan(&self, sql: &str, max_rows: usize) -> QueryRow {
         self.run_explain(sql, max_rows)

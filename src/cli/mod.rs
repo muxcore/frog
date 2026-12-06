@@ -91,7 +91,7 @@ pub struct CliArgs {
     #[arg(short = 'n', long, env = "FROG_NO_AUTOCOMMIT")]
     pub no_autocommit: bool,
 
-    /// How often the F2 session browser auto-refreshes, in seconds (default 60).
+    /// How often the F2 session browser auto-refreshes, in seconds (default 180).
     /// 0 disables auto-refresh (manual refresh with R).
     #[arg(long = "session-refresh-secs", env = "FROG_SESSION_REFRESH_SECS")]
     pub session_refresh_secs: Option<u64>,
@@ -138,7 +138,7 @@ pub struct DefaultsConfig {
     pub max_rows: Option<usize>,
     pub autocommit: Option<bool>,
     pub max_history: Option<usize>,
-    /// F2 session browser auto-refresh interval in seconds (default 60, 0 = manual only).
+    /// F2 session browser auto-refresh interval in seconds (default 180, 0 = manual only).
     /// Accepts `session_refresh` as a YAML alias for convenience.
     #[serde(default, alias = "session_refresh")]
     pub session_refresh_secs: Option<u64>,
@@ -298,7 +298,7 @@ impl Config {
             .and_then(|d| d.max_history)
             .unwrap_or(1000);
 
-        // F2 session browser auto-refresh interval, seconds. Default 60, 0 = manual only.
+        // F2 session browser auto-refresh interval, seconds. Default 180, 0 = manual only.
         // Precedence: CLI flag / FROG_SESSION_REFRESH_SECS env > FROG_SESSION_REFRESH
         // env alias > .env (either key) > config.yml defaults.session_refresh_secs
         // (alias: session_refresh) > built-in default.
@@ -339,7 +339,7 @@ impl Config {
                     .and_then(|c| c.defaults.as_ref())
                     .and_then(|d| d.session_refresh_secs)
             })
-            .unwrap_or(60);
+            .unwrap_or(180);
 
         // Custom clipboard copy helper (reads text on stdin).
         // Precedence: FROG_CLIPBOARD_CMD env > .env > config.yml defaults.clipboard_command.

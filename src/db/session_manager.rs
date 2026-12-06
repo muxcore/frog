@@ -1107,6 +1107,11 @@ pub struct Session {
     pub sql_loading: bool,
     /// Monotonic request id for F2 SQL loads (stale responses dropped).
     pub sql_req: u64,
+    /// Debounce deadline for the pending F2 SQL preload (`None` = no
+    /// preload scheduled). Arrow-key preloads only fire when the cursor
+    /// settles (`F2_SQL_DEBOUNCE_MS`), so fast scrolling issues one
+    /// capped fetch instead of one full fetch per row.
+    pub sql_debounce_until: Option<std::time::Instant>,
     /// True while a background F2 EXPLAIN is running.
     pub plan_loading: bool,
     /// Monotonic request id for F2 EXPLAIN loads (stale responses dropped).
@@ -1888,6 +1893,7 @@ impl Session {
             session_list_req: 0,
             sql_loading: false,
             sql_req: 0,
+            sql_debounce_until: None,
             plan_loading: false,
             plan_req: 0,
             explorer_schemas: Vec::new(),
@@ -2118,7 +2124,7 @@ pub struct SessionManager {
     pub max_rows: usize,
     /// Display string for NULL cells (from UiConfig.null_display).
     pub null_display: String,
-    /// F2 session browser auto-refresh interval, seconds (default 60, 0 = manual only).
+    /// F2 session browser auto-refresh interval, seconds (default 180, 0 = manual only).
     pub session_refresh_secs: u64,
 }
 
@@ -2227,7 +2233,7 @@ impl SessionManager {
             autocommit: true,
             max_rows: 10000,
             null_display: "(NULL)".into(),
-            session_refresh_secs: 60,
+            session_refresh_secs: 180,
         }
     }
 
@@ -3717,7 +3723,7 @@ impl SessionManager {
             sess.set_status(msg);
         }
         self.clamp_session_cursor(idx);
-        self.load_selected_sql();
+        self.schedule_selected_sql();
     }
 
     /// Cycle the sort column (`s`): col0 → col1 → … → last → unsorted → col0…
@@ -3743,7 +3749,7 @@ impl SessionManager {
             sess.set_status(msg);
         }
         self.clamp_session_cursor(idx);
-        self.load_selected_sql();
+        self.schedule_selected_sql();
     }
 
     /// Toggle sort direction (`S`). No-op message when nothing is sorted.
@@ -3778,7 +3784,7 @@ impl SessionManager {
             }
         }
         self.clamp_session_cursor(idx);
-        self.load_selected_sql();
+        self.schedule_selected_sql();
     }
 
     /// Request an F2 list refresh in the background (never blocks the UI).
@@ -3880,12 +3886,17 @@ impl SessionManager {
     /// TUI loop; only requests when the browser is open and the TTL expired.
     /// Never blocks: the refresh runs on a worker thread.
     pub fn tick_session_view(&mut self) {
+        // Settle-debounce: a scheduled per-row preload whose deadline passed
+        // fires here (UI-thread cheap check; the fetch runs on a worker).
+        self.fire_due_sql();
         if self.sessions[self.active_idx].mode != SessionMode::SessionView {
             return;
         }
         if self.sessions[self.active_idx].pending_query
             || self.sessions[self.active_idx].paging
             || self.sessions[self.active_idx].session_list_loading
+            || self.sessions[self.active_idx].sql_loading
+            || self.sessions[self.active_idx].plan_loading
         {
             return;
         }
@@ -3914,9 +3925,60 @@ impl SessionManager {
             s.sql_scroll = 0;
             s.session_view_error = None;
             s.sql_loading = false;
+            s.sql_debounce_until = None;
             s.plan_loading = false;
         }
         self.request_session_list();
+    }
+
+    /// Debounce delay before a scheduled F2 SQL preload fires (ms). Rapid
+    /// arrow-key scrolling reschedules instead of fetching, so only the
+    /// settled row hits the wire — and in-flight loads are invalidated via
+    /// `sql_req` (stale worker results are dropped in `poll_f2`).
+    const F2_SQL_DEBOUNCE_MS: u64 = 250;
+
+    /// Schedule a debounced preload of the highlighted row's (capped) SQL.
+    /// Cancels any in-flight load by bumping `sql_req` so its late result
+    /// is dropped as stale. No-op outside SessionView.
+    pub fn schedule_selected_sql(&mut self) {
+        let idx = self.active_idx;
+        if self.sessions[idx].mode != SessionMode::SessionView {
+            return;
+        }
+        // Invalidate in-flight SQL so a fast scroll doesn't pay for rows
+        // nobody looks at; the worker result arrives stale and is dropped.
+        self.sessions[idx].sql_req = self.sessions[idx].sql_req.wrapping_add(1);
+        self.sessions[idx].sql_loading = false;
+        self.sessions[idx].sql_debounce_until = Some(
+            std::time::Instant::now() + std::time::Duration::from_millis(Self::F2_SQL_DEBOUNCE_MS),
+        );
+    }
+
+    /// Fire a due debounced preload (called from `tick_session_view` and
+    /// `poll_f2`). Skips while a query page is loading or another SQL fetch
+    /// is already in flight.
+    fn fire_due_sql(&mut self) {
+        let due = {
+            let sess = &self.sessions[self.active_idx];
+            match sess.sql_debounce_until {
+                Some(t) if t <= std::time::Instant::now() => true,
+                _ => false,
+            }
+        };
+        if !due {
+            return;
+        }
+        self.sessions[self.active_idx].sql_debounce_until = None;
+        let (in_view, busy) = {
+            let sess = &self.sessions[self.active_idx];
+            (
+                sess.mode == SessionMode::SessionView,
+                sess.pending_query || sess.paging || sess.sql_loading || sess.session_list_loading,
+            )
+        };
+        if in_view && !busy {
+            self.load_selected_sql();
+        }
     }
 
     /// Move the F2 highlight and preload that row's SQL in the background.
@@ -3932,7 +3994,9 @@ impl SessionManager {
         let next = cur.saturating_add(delta).clamp(0, len as isize - 1) as usize;
         if next != self.sessions[idx].session_view_cursor {
             self.sessions[idx].session_view_cursor = next;
-            self.load_selected_sql();
+            // Debounced: fires only when the cursor settles, so fast
+            // scrolling issues one capped fetch instead of one per row.
+            self.schedule_selected_sql();
         } else {
             // Cursor didn't move (already at top/bottom): only reload when we
             // have neither text nor a recorded failure for this row and no
@@ -3953,16 +4017,20 @@ impl SessionManager {
                 )
             };
             if !has_text && !has_error && !loading && !already_for_row {
-                self.load_selected_sql();
+                self.schedule_selected_sql();
             }
         }
     }
 
-    /// Load the full SQL text of the highlighted F2 row in the background.
-    /// Clears any previous plan; failures surface as a status message when
-    /// the worker result arrives. Reads from the visible (filtered/sorted)
-    /// list.
+    /// Load the capped preview (~1KB) of the highlighted F2 row in the
+    /// background. Clears any previous plan; failures surface as a status
+    /// message when the worker result arrives. Reads from the visible
+    /// (filtered/sorted) list. Full text is fetched only on demand
+    /// (`explain_selected`), so arrow-key scrolling never pulls CLOBs or
+    /// multi-MB query text over the wire.
     pub fn load_selected_sql(&mut self) {
+        // A direct load consumes any pending debounce (no double fetch).
+        self.sessions[self.active_idx].sql_debounce_until = None;
         let (info, label) = {
             let idx = self.active_idx;
             let cursor = self.sessions[idx].session_view_cursor;
@@ -4013,7 +4081,7 @@ impl SessionManager {
         let tx = self.f2sql_tx.clone();
         thread::spawn(move || {
             let _guard = exec_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let res = conn.session_sql(&info).map_err(|e| e.to_string());
+            let res = conn.session_sql_preview(&info).map_err(|e| e.to_string());
             let _ = tx.send(F2SqlMsg {
                 sid,
                 req,
@@ -4024,31 +4092,28 @@ impl SessionManager {
     }
 
     /// Run EXPLAIN for the highlighted F2 row's SQL in the background.
+    /// The worker fetches the FULL text on demand (`session_sql`) and then
+    /// explains it, so the arrow-key preload pane can stay capped (~1KB)
+    /// without truncating the explained statement. Idle rows (no SQL_ID)
+    /// are a no-op.
     pub fn explain_selected(&mut self) {
         let idx = self.active_idx;
-        if self.sessions[idx].plan_sql_text.is_none() {
-            // Idle rows (no SQL_ID) record `plan_sql_error`: do not loop back
-            // into `load_selected_sql` — there is nothing to EXPLAIN.
-            if self.sessions[idx].plan_sql_error.is_some() {
-                return;
-            }
-            if !self.sessions[idx].sql_loading {
-                self.load_selected_sql();
-                self.sessions[self.active_idx]
-                    .set_status("Loading SQL first — press Enter again to EXPLAIN");
-            }
+        // Idle rows record `plan_sql_error`: nothing to EXPLAIN.
+        if self.sessions[idx].plan_sql_error.is_some() {
             return;
         }
         if self.sessions[idx].plan_loading {
             return;
         }
-        let (sql, max_rows) = {
-            let sess = &self.sessions[idx];
-            match sess.plan_sql_text.clone() {
-                Some(t) if !t.trim().is_empty() => (t, sess.page_size),
-                _ => return,
-            }
+        let info = match self
+            .visible_session_list()
+            .get(self.sessions[idx].session_view_cursor)
+            .cloned()
+        {
+            Some(info) => info,
+            None => return,
         };
+        let max_rows = self.sessions[idx].page_size;
         let Some(conn) = self.active_connection() else {
             self.sessions[idx].set_status("Not connected. Use Ctrl+O to connect.");
             return;
@@ -4060,12 +4125,28 @@ impl SessionManager {
             let sess = &mut self.sessions[idx];
             sess.plan_req = req;
             sess.plan_loading = true;
+            sess.set_status("Loading full SQL + EXPLAIN…");
             sid = sess.id;
         }
         let tx = self.f2plan_tx.clone();
         thread::spawn(move || {
             let _guard = exec_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let result = conn.explain_plan(&sql, max_rows);
+            // Full (uncapped) text: EXPLAIN must see the whole statement.
+            let result = match conn.session_sql(&info) {
+                Ok(full) if !full.trim().is_empty() => conn.explain_plan(&full, max_rows),
+                Ok(_) => crate::db::connection::QueryRow::error(
+                    "Nothing to explain.".into(),
+                    0,
+                    0,
+                    max_rows,
+                ),
+                Err(e) => crate::db::connection::QueryRow::error(
+                    e.to_string(),
+                    0,
+                    0,
+                    max_rows,
+                ),
+            };
             let _ = tx.send(F2PlanMsg { sid, req, result });
         });
     }
@@ -4105,19 +4186,24 @@ impl SessionManager {
             let idx = self.active_idx;
             self.clamp_session_cursor(idx);
         }
-        // If the list just arrived and no SQL is loaded yet, load it.
-        // Guarded by `plan_for`: idle rows (no SQL_ID) resolve to an error
-        // which leaves `plan_sql_text` as None — without the label check we
-        // would spawn a failing load on every frame and the SQL/plan panes
-        // would flicker between "Loading…" states. A row is only (re)loaded
-        // when the highlight points at a label we have not attempted yet
-        // (or after an explicit `r`/`R`, which clears `plan_for`).
+        // If the list just arrived and no SQL is loaded yet, schedule it
+        // (debounced: fires when the cursor settles). Guarded by `plan_for`:
+        // idle rows (no SQL_ID) resolve to an error which leaves
+        // `plan_sql_text` as None — without the label check we would spawn a
+        // failing load on every frame and the SQL/plan panes would flicker
+        // between "Loading…" states. A row is only (re)loaded when the
+        // highlight points at a label we have not attempted yet (or after an
+        // explicit `r`/`R`, which clears `plan_for`). Skipped while a query
+        // page is loading so F2 never contends with the main result fetch.
         let need_sql = {
             let sess = &self.sessions[self.active_idx];
             if sess.mode != SessionMode::SessionView
                 || sess.session_list_cache.is_empty()
                 || sess.plan_sql_text.is_some()
                 || sess.sql_loading
+                || sess.pending_query
+                || sess.paging
+                || sess.sql_debounce_until.is_some()
             {
                 false
             } else if sess.plan_sql_error.is_some() {
@@ -4138,8 +4224,11 @@ impl SessionManager {
             }
         };
         if need_sql {
-            self.load_selected_sql();
+            self.schedule_selected_sql();
         }
+        // A debounce whose deadline passed while the list was loading fires
+        // now that the rows are in.
+        self.fire_due_sql();
         for _ in 0..16 {
             let msg = match self.f2sql_rx.try_recv() {
                 Ok(m) => m,
@@ -7018,5 +7107,36 @@ mod tests {
             sm.sessions[0].selected_table_text(true, true).as_deref(),
             Some("Column\tRow 1\nA\ta1")
         );
+    }
+
+    #[test]
+    fn f2_sql_preload_is_debounced_and_cancels_in_flight() {
+        let mut sm = SessionManager::new();
+        // Fresh default: 180s auto-refresh (0 = manual only still).
+        assert_eq!(sm.session_refresh_secs, 180);
+        sm.sessions[0].mode = SessionMode::SessionView;
+        // No-op outside SessionView.
+        sm.sessions[0].mode = SessionMode::Query;
+        sm.schedule_selected_sql();
+        assert!(sm.sessions[0].sql_debounce_until.is_none());
+        sm.sessions[0].mode = SessionMode::SessionView;
+        // Schedule invalidates any in-flight load via sql_req bump.
+        let before = sm.sessions[0].sql_req;
+        sm.sessions[0].sql_loading = true;
+        sm.schedule_selected_sql();
+        assert!(sm.sessions[0].sql_req == before.wrapping_add(1));
+        assert!(!sm.sessions[0].sql_loading);
+        assert!(sm.sessions[0].sql_debounce_until.is_some());
+        // Not due yet: nothing fires, debounce stays armed.
+        sm.fire_due_sql();
+        assert!(sm.sessions[0].sql_debounce_until.is_some());
+        // Expired deadline with no connection: load attempt clears the
+        // debounce and records the failure (no panic, no thread needed
+        // beyond the early return).
+        sm.sessions[0].sql_debounce_until =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
+        sm.sessions[0].sql_loading = false;
+        sm.fire_due_sql();
+        assert!(sm.sessions[0].sql_debounce_until.is_none());
     }
 }
