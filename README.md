@@ -173,9 +173,9 @@ All connection parameters can be supplied via CLI flags, environment variables, 
 | `--db-type` | `FROG_DB_TYPE` | `oracle` (default) or `postgres` (`pg`/`postgresql` accepted) |
 | `-c`, `--connection` | `FROG_CONNECTION` | Named entry from `config.yml` `connections[]` |
 | `-f`, `--config` | `FROG_CONFIG` | Config file path (default `~/.config/frog/config.yml`) |
-| `--max-rows` | `FROG_MAX_ROWS` | Maximum rows held in the result viewer (default `10000`) |
+| `--max-rows` | `FROG_MAX_ROWS` | Maximum rows held in the result viewer (default `1000`) |
 | `-n`, `--no-autocommit` | `FROG_NO_AUTOCOMMIT` | Start with autocommit off |
-| `--session-refresh-secs` | `FROG_SESSION_REFRESH_SECS` | F2 auto-refresh interval in seconds (default `60`, `0` = manual only) |
+| `--session-refresh-secs` | `FROG_SESSION_REFRESH_SECS` | F2 auto-refresh interval in seconds (default `180`, `0` = manual only) |
 | `-h`, `--help` / `-V`, `--version` | | Usage / version |
 
 There is intentionally **no password flag** (it would leak via `ps`). Use
@@ -219,7 +219,7 @@ PGPASSWORD=tiger
 # (DATABASE_URL works as a fallback for ORACLE_CONNECT)
 ```
 
-Supported keys: `ORACLE_CONNECT`, `DATABASE_URL`, `ORACLE_HOST`, `ORACLE_PORT`, `ORACLE_SERVICE`, `ORACLE_USER`, `ORACLE_PASSWORD`, `FROG_DB_TYPE`, `FROG_CONNECTION`, `FROG_CONFIG`, `FROG_MAX_ROWS`, `FROG_NO_AUTOCOMMIT`, `FROG_SESSION_REFRESH_SECS` (`FROG_SESSION_REFRESH` accepted as an alias), `FROG_CLIPBOARD_CMD`, `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD`, `PGSSLMODE`, `FROG_SSLMODE`. Comments (`#`) and quoted values are handled; keys already present in the environment keep their environment value and are reported as ignored. If `--db-type` is omitted, frog selects postgres when only `PG*` variables are set, otherwise oracle.
+Supported keys: `ORACLE_CONNECT`, `DATABASE_URL`, `ORACLE_HOST`, `ORACLE_PORT`, `ORACLE_SERVICE`, `ORACLE_USER`, `ORACLE_PASSWORD`, `FROG_DB_TYPE`, `FROG_CONNECTION`, `FROG_CONFIG`, `FROG_MAX_ROWS`, `FROG_NO_AUTOCOMMIT`, `FROG_SESSION_REFRESH_SECS` (`FROG_SESSION_REFRESH` accepted as an alias), `FROG_CLIPBOARD_CMD`, `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD`, `PGSSLMODE`, `FROG_SSLMODE`, `FROG_MAX_VALUE_BYTES`. Comments (`#`) and quoted values are handled; keys already present in the environment keep their environment value and are reported as ignored. If `--db-type` is omitted, frog selects postgres when only `PG*` variables are set, otherwise oracle.
 
 > **Dialog shows defaults?** The `.env` is read from the directory frog is *started* in — a `.env` elsewhere is ignored. If nothing configures the connection, frog prints `no connection settings from CLI flags, env vars or ./.env …` at startup and `frog --help` lists every variable it understands.
 
@@ -488,11 +488,11 @@ connections:
     database: myapp   # 'service:' works as an alias when 'database:' is omitted
     user: scott
 defaults:
-  max_rows: 10000
+  max_rows: 1000
   autocommit: true
   max_history: 1000
-  session_refresh_secs: 60  # F2 auto-refresh interval, seconds; 0 = manual (R) only
-  # session_refresh: 60     # alias for the key above (use one or the other)
+  session_refresh_secs: 180  # F2 auto-refresh interval, seconds; 0 = manual (R) only
+  # session_refresh: 180     # alias for the key above (use one or the other)
   # clipboard_command: "wl-copy"   # any command that reads text on stdin
 ui:
   null_display: "(NULL)"
@@ -508,8 +508,8 @@ plug in a custom clipboard bridge.
 
 ## Backend notes
 
-- **Pagination**: Oracle pages with `ROWNUM`/`OFFSET … FETCH`, Postgres with `LIMIT`/`OFFSET`. The result viewer and F12 previews append the next page automatically when you scroll near the end; `Ctrl+F` fetches one explicitly (20 rows per preview page, `page_size` for query results). The viewer keeps at most `--max-rows` rows (default `10000`).
-- **Session browser (F2)**: Oracle reads `v$session` (SQL text via `v$sql`), Postgres reads `pg_stat_activity`. `↑`/`↓` picks a row, its SQL loads automatically in the background (arrow keys never block, even over slow links), `Enter` runs `EXPLAIN` (`EXPLAIN PLAN` + `DBMS_XPLAN` on Oracle, plain `EXPLAIN` — never `ANALYZE` — on Postgres), `r` reloads the SQL, `R`/`F5` refreshes the list, `a` toggles the ACTIVE-only filter, `s` cycles the sort column, `S` toggles sort direction. `Tab` focuses List/SQL/Plan; `F11` zooms the focused pane, `Alt+↑`/`↓` grows/shrinks it, and `↑`/`↓`/`PgUp`/`PgDn`/`Home`/`End` scroll the focused SQL or plan pane (`←`/`→` scroll the plan sideways; the wheel scrolls the pane under the mouse). Auto-refresh interval (default 60s) via `--session-refresh-secs` / `FROG_SESSION_REFRESH_SECS` (`FROG_SESSION_REFRESH` alias) / `.env` (same) / `config.yml` `defaults.session_refresh_secs` (`session_refresh` alias); `0` disables auto-refresh.
+<- **Pagination**: Oracle pages with `ROWNUM`/`OFFSET … FETCH`, Postgres with `LIMIT`/`OFFSET` (each page capped at 500 rows on the wire). The result viewer and F12 previews append the next page automatically when you scroll near the end; `Ctrl+F` fetches one explicitly (20 rows per preview page, `page_size` for query results). The first fetched page doubles as the initial display — no extra `COUNT(*)` or re-execution. The viewer keeps at most `--max-rows` rows (default `1000`; raise with `--max-rows`/`FROG_MAX_ROWS`). F12 previews project known columns explicitly and truncate CLOB/TEXT payloads to 1k per value.
+- **Session browser (F2)**: Oracle reads `v$session` (SQL text via `v$sql`), Postgres reads `pg_stat_activity`. `↑`/`↓` picks a row, its SQL preview (~1KB) loads automatically in the background once the cursor settles (250ms debounce, arrow keys never block, even over slow links), `Enter` runs `EXPLAIN` on the full text (`EXPLAIN PLAN` + `DBMS_XPLAN` on Oracle, plain `EXPLAIN` — never `ANALYZE` — on Postgres), `r` reloads the SQL, `R`/`F5` refreshes the list, `a` toggles the ACTIVE-only filter, `s` cycles the sort column, `S` toggles sort direction. `Tab` focuses List/SQL/Plan; `F11` zooms the focused pane, `Alt+↑`/`↓` grows/shrinks it, and `↑`/`↓`/`PgUp`/`PgDn`/`Home`/`End` scroll the focused SQL or plan pane (`←`/`→` scroll the plan sideways; the wheel scrolls the pane under the mouse). Auto-refresh interval (default 180s) via `--session-refresh-secs` / `FROG_SESSION_REFRESH_SECS` (`FROG_SESSION_REFRESH` alias) / `.env` (same) / `config.yml` `defaults.session_refresh_secs` (`session_refresh` alias); `0` disables auto-refresh.
 - **F2 privileges (Oracle)**: the browser needs dictionary access. If F2 shows an error about it, ask your DBA for e.g.:
   ```sql
   GRANT SELECT_CATALOG_ROLE TO scott;
@@ -519,7 +519,8 @@ plug in a custom clipboard bridge.
   ```
 - **DB explorer (F12)**: schema / group / object / column levels load in the background too — expanding nodes never freezes the UI; a `⟳` in the tree title marks in-flight loads.
 - **Postgres statements**: besides `SELECT`/`WITH`, `VALUES`/`TABLE`/`SHOW` and `… RETURNING` run as queries and return rows.
-- **Postgres TLS**: plaintext by default; set `PGSSLMODE=require` (`FROG_SSLMODE` alias, also via `.env`) for managed/`hostssl` servers (`prefer`/`allow` try TLS then fall back; `verify-ca`/`verify-full` verify the chain with system certs). TLS uses a vendored OpenSSL build, so frog starts even on hosts without system `libssl`/`libcrypto`; the `Ctrl+O` dialog and `F1` help show `TLS status: available` or a red `TLS NOT SUPPORTED — …` hint, and connect errors point at `PGSSLMODE`.
+- **Postgres TLS**: plaintext by default (`FROG_SSLMODE=disable`, best on trusted LANs — skips the TLS handshake bytes entirely); set `PGSSLMODE=require` (`FROG_SSLMODE` alias, also via `.env`) for managed/`hostssl` servers (`prefer`/`allow` try TLS then fall back, caching the probe per host:port so later connects skip the wasted handshake; `verify-ca`/`verify-full` verify the chain with system certs). TLS uses a vendored OpenSSL build, so frog starts even on hosts without system `libssl`/`libcrypto`; the `Ctrl+O` dialog and `F1` help show `TLS status: available` or a red `TLS NOT SUPPORTED — …` hint, and connect errors point at `PGSSLMODE`. Connect timeout is 5s with TCP keepalive (30s idle / 10s interval).
+- **Payload caps**: every TEXT/CLOB display value is capped at `FROG_MAX_VALUE_BYTES` (default 2000 bytes) with a `[…truncated N bytes]` marker; heavy dictionary fetches (Oracle `V$SQL` fulltext via `DBMS_LOB.SUBSTR`, `ALL_SOURCE`, comments; Postgres `pg_stat_activity` query, `pg_get_functiondef`, comments/defaults) use SQL-side `SUBSTR`/`LEFT` so the saving happens on the wire, not just in the UI.
 - **Result transpose**: `Alt+T` (or `:transpose`) is a pure view transform over rows already in memory — it never issues another query. Column names go down the first column (`Column | Row 1 | Row 2 …`); `Ctrl+F` still pages the source rows, which appear as new columns. Rendering (Table/Markdown/ASCII), `Ctrl+Y`, drag-selection copy and incremental search all use the displayed orientation. `Alt+D` (or `:diff [on|off]`) further keeps only the original columns whose values differ across the loaded rows, leaving the header row in place — ideal for spotting what changed between similar records.
 
 ## Scripting

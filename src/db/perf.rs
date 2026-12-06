@@ -233,15 +233,15 @@ SELECT
   b.username AS blocker_user,
   b.status AS blocker_status,
   w.seconds_in_wait AS wait_secs,
-  w.event AS wait_event,
+  SUBSTR(w.event, 1, 64) AS wait_event,
   CASE
     WHEN o.object_name IS NOT NULL THEN o.owner || '.' || o.object_name
     ELSE NULL
   END AS locked_object,
   w.sql_id AS waiter_sql_id,
   b.sql_id AS blocker_sql_id,
-  w.machine,
-  w.program
+  SUBSTR(w.machine, 1, 32) AS machine,
+  SUBSTR(w.program, 1, 40) AS program
 FROM v$session w
 LEFT JOIN v$session b ON b.sid = w.blocking_session
 LEFT JOIN all_objects o ON o.object_id = w.row_wait_obj#
@@ -263,10 +263,10 @@ SELECT
   ROUND(st.value / 100, 2) AS cpu_sec,
   ROUND(RATIO_TO_REPORT(st.value) OVER () * 100, 1) AS share_pct,
   s.sql_id,
-  CASE WHEN s.state != 'WAITING' THEN 'ON CPU' ELSE s.event END AS current_activity,
+  CASE WHEN s.state != 'WAITING' THEN 'ON CPU' ELSE SUBSTR(s.event, 1, 64) END AS current_activity,
   s.last_call_et AS call_secs,
-  s.machine,
-  s.program
+  SUBSTR(s.machine, 1, 32) AS machine,
+  SUBSTR(s.program, 1, 40) AS program
 FROM v$session s
 JOIN v$sesstat st ON st.sid = s.sid
 JOIN v$statname sn ON sn.statistic# = st.statistic#
@@ -283,10 +283,10 @@ SELECT
   s.status,
   s.last_call_et AS query_secs,
   CASE WHEN s.state != 'WAITING' THEN 'ON CPU' ELSE s.wait_class END AS activity,
-  s.event,
+  SUBSTR(s.event, 1, 64) AS event,
   s.sql_id,
-  s.machine,
-  s.program
+  SUBSTR(s.machine, 1, 32) AS machine,
+  SUBSTR(s.program, 1, 40) AS program
 FROM v$session s
 WHERE s.type != 'BACKGROUND'
   AND s.status = 'ACTIVE'
@@ -365,8 +365,8 @@ SELECT
   ROUND(p.pga_max_mem / 1048576, 2) AS pga_max_mb,
   ROUND(RATIO_TO_REPORT(p.pga_used_mem) OVER () * 100, 1) AS share_pct,
   s.sql_id,
-  s.machine,
-  s.program
+  SUBSTR(s.machine, 1, 32) AS machine,
+  SUBSTR(s.program, 1, 40) AS program
 FROM v$session s
 JOIN v$process p ON p.addr = s.paddr
 WHERE s.type != 'BACKGROUND'
@@ -409,7 +409,7 @@ SELECT * FROM (
     elapsed_seconds AS elapsed_sec,
     time_remaining AS rem_sec,
     sql_id,
-    message
+    SUBSTR(message, 1, 100) AS message
   FROM v$session_longops
   WHERE totalwork > 0
   ORDER BY CASE WHEN time_remaining > 0 THEN 0 ELSE 1 END, start_time DESC
@@ -481,7 +481,7 @@ SELECT
   t.log_io,
   t.phy_io,
   s.sql_id,
-  s.program
+  SUBSTR(s.program, 1, 40) AS program
 FROM v$transaction t
 JOIN v$session s ON s.taddr = t.addr
 ORDER BY t.used_ublk DESC, t.start_date ASC",
@@ -526,8 +526,8 @@ SELECT
   END AS activity,
   GREATEST(EXTRACT(EPOCH FROM (clock_timestamp() - query_start))::numeric(12,1), 0) AS query_secs,
   GREATEST(EXTRACT(EPOCH FROM (clock_timestamp() - xact_start))::numeric(12,1), 0) AS xact_secs,
-  application_name AS app,
-  COALESCE(client_addr::text, 'local') AS client,
+  LEFT(application_name, 32) AS app,
+  LEFT(COALESCE(client_addr::text, 'local'), 18) AS client,
   LEFT(REPLACE(query, E'\\n', ' '), 100) AS sql_preview
 FROM pg_stat_activity
 WHERE datname = current_database()
@@ -627,7 +627,7 @@ SELECT
   GREATEST(EXTRACT(EPOCH FROM (clock_timestamp() - state_change))::numeric(12,1), 0) AS state_secs,
   backend_xid::text AS xid,
   backend_xmin::text AS xmin_horizon,
-  application_name AS app,
+  LEFT(application_name, 32) AS app,
   LEFT(REPLACE(query, E'\\n', ' '), 90) AS last_query
 FROM pg_stat_activity
 WHERE datname = current_database()
@@ -643,7 +643,7 @@ ORDER BY xact_secs DESC",
         sql: "\
 SELECT
   COALESCE(wait_event_type, 'CPU') AS wait_type,
-  COALESCE(wait_event, 'Running on CPU') AS wait_event,
+  LEFT(COALESCE(wait_event, 'Running on CPU'), 64) AS wait_event,
   state,
   COUNT(*)::bigint AS sessions,
   ROUND((COUNT(*) * 100.0 / NULLIF(SUM(COUNT(*)) OVER (), 0))::numeric, 1) AS share_pct,
@@ -663,7 +663,7 @@ ORDER BY sessions DESC, max_state_secs DESC",
         description: "Top 30 relations by total disk footprint (heap + TOAST + indexes)",
         sql: "\
 SELECT
-  n.nspname || '.' || c.relname AS relation,
+  LEFT(n.nspname || '.' || c.relname, 80) AS relation,
   ROUND(pg_total_relation_size(c.oid) / 1048576.0, 1) AS total_mb,
   ROUND(pg_table_size(c.oid) / 1048576.0, 1) AS table_mb,
   ROUND(pg_indexes_size(c.oid) / 1048576.0, 1) AS index_mb,
@@ -683,7 +683,7 @@ LIMIT 30",
         description: "Tables with dead-tuple bloat needing VACUUM / ANALYZE attention",
         sql: "\
 SELECT
-  schemaname || '.' || relname AS table_name,
+  LEFT(schemaname || '.' || relname, 80) AS table_name,
   n_live_tup AS live_rows,
   n_dead_tup AS dead_rows,
   ROUND((n_dead_tup * 100.0 / NULLIF(n_live_tup + n_dead_tup, 0))::numeric, 1) AS dead_pct,
@@ -701,7 +701,7 @@ LIMIT 30",
         description: "Tables with heavy sequential scans (missing indexes?) or disk block reads",
         sql: "\
 SELECT
-  s.schemaname || '.' || s.relname AS table_name,
+  LEFT(s.schemaname || '.' || s.relname, 80) AS table_name,
   s.seq_scan,
   COALESCE(s.idx_scan, 0) AS idx_scan,
   ROUND((COALESCE(s.idx_scan, 0) * 100.0 / NULLIF(s.seq_scan + COALESCE(s.idx_scan, 0), 0))::numeric, 1) AS idx_use_pct,
@@ -726,7 +726,7 @@ WITH maxc AS (
 )
 SELECT
   COALESCE(usename, '(bg)') AS username,
-  COALESCE(NULLIF(application_name, ''), '(none)') AS app,
+  LEFT(COALESCE(NULLIF(application_name, ''), '(none)'), 32) AS app,
   COALESCE(state, 'background') AS state,
   COUNT(*)::bigint AS connections,
   ROUND((COUNT(*) * 100.0 / NULLIF((SELECT max_conn FROM maxc), 0))::numeric, 1) AS conn_pct

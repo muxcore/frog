@@ -83,6 +83,10 @@ fn is_tls_fallback_retryable(err: &str) -> bool {
     if lower.contains("password authentication failed")
         || lower.contains("authentication failed")
         || lower.contains("no pg_hba.conf entry")
+        || lower.contains("password:")
+        || lower.contains("sasl")
+        || lower.contains("scram")
+        || lower.contains("md5")
         || lower.contains("role")
             && lower.contains("does not exist")
         || lower.contains("database")
@@ -130,6 +134,31 @@ pub fn tls_unavailable_reason() -> Option<String> {
             }
         })
         .clone()
+}
+
+/// Per-endpoint cache of TLS handshake outcomes (`host:port` -> TLS ok).
+/// With `prefer`/`allow`, a previously failed TLS probe skips the TLS
+/// handshake on later connects and goes straight to plaintext, saving a
+/// full wasted handshake per connect. Successes are cached too so the fast
+/// path stays a single attempt.
+fn tls_probe_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, bool>> {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<std::sync::Mutex<std::collections::HashMap<String, bool>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn tls_probe_cached(endpoint: &str) -> Option<bool> {
+    tls_probe_cache()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(endpoint).copied())
+}
+
+fn tls_probe_record(endpoint: &str, ok: bool) {
+    if let Ok(mut m) = tls_probe_cache().lock() {
+        m.insert(endpoint.to_string(), ok);
+    }
 }
 
 /// Build a TLS connector with a hint that names the missing system libs when
@@ -368,7 +397,9 @@ impl PgConnection {
                     let mut vals = Vec::with_capacity(row.len());
                     for i in 0..row.len() {
                         let s = match row.try_get(i) {
-                            Ok(Some(v)) => v.to_string(),
+                            Ok(Some(v)) => {
+                                super::connection::truncate_display_value(v.to_string())
+                            }
                             _ => self.null_display.clone(),
                         };
                         byte_count += s.len();
@@ -422,10 +453,21 @@ impl PgConnection {
         if !password.is_empty() {
             cfg.password(password);
         }
-        cfg.connect_timeout(std::time::Duration::from_secs(10));
+        cfg.connect_timeout(std::time::Duration::from_secs(5));
+        // Idle keepalive keeps long-lived sessions behind NAT/firewalls alive
+        // without extra query traffic (a few small ACK probes, no SQL bytes).
+        cfg.keepalives(true);
+        cfg.keepalives_idle(std::time::Duration::from_secs(30));
+        cfg.keepalives_interval(std::time::Duration::from_secs(10));
         let mode = pg_sslmode();
         let wants_tls = sslmode_wants_tls(&mode);
-        let (client, use_tls) = if !wants_tls {
+        let endpoint = format!("{}:{}", host, port);
+        // `prefer`/`allow` with a previously failed TLS probe skip the TLS
+        // handshake entirely and go straight to plaintext (one connection
+        // instead of two). A cached success (or no entry) tries TLS first.
+        let skip_tls_probe =
+            sslmode_fallback_allowed(&mode) && tls_probe_cached(&endpoint) == Some(false);
+        let (client, use_tls) = if !wants_tls || skip_tls_probe {
             let client = cfg.connect(postgres::NoTls).map_err(|e| {
                 anyhow::anyhow!(
                     "{}",
@@ -435,8 +477,12 @@ impl PgConnection {
             (client, false)
         } else {
             match cfg.connect(make_tls_connector()?) {
-                Ok(client) => (client, true),
+                Ok(client) => {
+                    tls_probe_record(&endpoint, true);
+                    (client, true)
+                }
                 Err(e) if sslmode_fallback_allowed(&mode) && is_tls_fallback_retryable(&e.to_string()) => {
+                    tls_probe_record(&endpoint, false);
                     let client = cfg.connect(postgres::NoTls).map_err(|e2| {
                         anyhow::anyhow!(
                             "{}\n(TLS attempt also failed: {})",
@@ -530,6 +576,11 @@ impl PgConnection {
         ) {
             return self.run_query(sql, page_size);
         }
+        // Cap the wire budget per round trip; the caller pages for the rest.
+        // No COUNT(*) is issued — the first page doubles as the initial
+        // display and `truncated` (via a +1 look-ahead row) says whether
+        // another page exists.
+        let page_size = crate::db::connection::clamp_page_size(page_size);
         let start = std::time::Instant::now();
         let inner_sql = sql.trim().trim_end_matches(';').trim();
         let paged_sql = format!(
@@ -560,10 +611,49 @@ impl PgConnection {
             .lock()
             .map_err(|e| anyhow::anyhow!("connection locked: {}", e))?;
         let stmt = client
-            .prepare("SELECT COALESCE(query, '') FROM pg_stat_activity WHERE pid = $1")
+            .prepare(
+                "SELECT LEFT(COALESCE(query, ''), 2000), octet_length(COALESCE(query, '')) \
+                 FROM pg_stat_activity WHERE pid = $1",
+            )
             .map_err(|e| anyhow::anyhow!("{}", e))?;
         let rows = client
             .query(&stmt, &[&pid])
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        match rows.into_iter().next() {
+            Some(row) => {
+                let q: String = row.try_get(0).unwrap_or_default();
+                let total: i64 = row.try_get(1).unwrap_or(0);
+                if q.trim().is_empty() {
+                    Err(anyhow::anyhow!(
+                        "backend {} has no current query (idle)",
+                        pid
+                    ))
+                } else if (total as usize) > q.len() {
+                    Ok(format!(
+                        "{}[…truncated {} bytes]",
+                        q,
+                        (total as usize).saturating_sub(q.len())
+                    ))
+                } else {
+                    Ok(super::connection::truncate_display_value(q))
+                }
+            }
+            None => Err(anyhow::anyhow!("backend {} is gone", pid)),
+        }
+    }
+
+    /// Capped (~n chars) per-backend query head for F2 preloads.
+    fn fetch_backend_query_capped(&self, pid: i32, cap: usize) -> anyhow::Result<String> {
+        let cap = cap.clamp(40, 4000) as i32;
+        let mut client = self
+            .client
+            .lock()
+            .map_err(|e| anyhow::anyhow!("connection locked: {}", e))?;
+        let stmt = client
+            .prepare("SELECT LEFT(COALESCE(query, ''), $2) FROM pg_stat_activity WHERE pid = $1")
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        let rows = client
+            .query(&stmt, &[&pid, &cap])
             .map_err(|e| anyhow::anyhow!("{}", e))?;
         match rows.into_iter().next() {
             Some(row) => {
@@ -817,7 +907,7 @@ impl PgConnection {
                     .prepare(
                         "SELECT c.oid::bigint, c.relkind::text, \
                                 CASE WHEN c.relkind = 'p' THEN pg_get_partkeydef(c.oid) ELSE '' END, \
-                                COALESCE(obj_description(c.oid, 'pg_class'), '') \
+                                LEFT(COALESCE(obj_description(c.oid, 'pg_class'), ''), 2000) \
                          FROM pg_catalog.pg_class c \
                          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
                          WHERE n.nspname = $1 AND c.relname = $2",
@@ -839,9 +929,9 @@ impl PgConnection {
                         "SELECT a.attname, \
                                 pg_catalog.format_type(a.atttypid, a.atttypmod), \
                                 NOT a.attnotnull, \
-                                COALESCE(pg_catalog.pg_get_expr(ad.adbin, ad.adrelid), ''), \
+                                LEFT(COALESCE(pg_catalog.pg_get_expr(ad.adbin, ad.adrelid), ''), 2000), \
                                 a.attidentity::text, \
-                                COALESCE(col_description(a.attrelid, a.attnum), '') \
+                                LEFT(COALESCE(col_description(a.attrelid, a.attnum), ''), 2000) \
                          FROM pg_catalog.pg_attribute a \
                          LEFT JOIN pg_catalog.pg_attrdef ad \
                            ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum \
@@ -1091,12 +1181,15 @@ impl PgConnection {
             }
             _ => {
                 // Functions/procedures: emit all overloads cleanly.
+                // Wire-saving: fetch only a LEFT() prefix plus the full byte
+                // length so a huge plpgsql body doesn't cross the wire.
                 let stmt = client
                     .prepare(
-                        "SELECT pg_get_functiondef(p.oid) FROM pg_proc p \
-                         JOIN pg_namespace n ON n.oid = p.pronamespace \
-                         WHERE n.nspname = $1 AND p.proname = $2 \
-                         ORDER BY p.oid LIMIT 10",
+                        "SELECT LEFT(d.def, 2000), octet_length(d.def) FROM \
+                         (SELECT pg_get_functiondef(p.oid) AS def FROM pg_proc p \
+                          JOIN pg_namespace n ON n.oid = p.pronamespace \
+                          WHERE n.nspname = $1 AND p.proname = $2 \
+                          ORDER BY p.oid LIMIT 10) AS d",
                     )
                     .map_err(|e| anyhow::anyhow!("{}", verbose_pg_error(&e)))?;
                 let rows = client
@@ -1104,7 +1197,23 @@ impl PgConnection {
                     .map_err(|e| anyhow::anyhow!("{}", verbose_pg_error(&e)))?;
                 let defs: Vec<String> = rows
                     .into_iter()
-                    .filter_map(|r| r.try_get::<_, String>(0).ok())
+                    .filter_map(|r| {
+                        let prefix: String = r.try_get(0).unwrap_or_default();
+                        let total: i64 = r.try_get(1).unwrap_or(0);
+                        if prefix.trim().is_empty() {
+                            return None;
+                        }
+                        let full = if (total as usize) > prefix.len() {
+                            format!(
+                                "{}[…truncated {} bytes]",
+                                prefix,
+                                (total as usize).saturating_sub(prefix.len())
+                            )
+                        } else {
+                            prefix
+                        };
+                        Some(full)
+                    })
                     .filter(|s| !s.trim().is_empty())
                     .map(|s| {
                         let t = s.trim_end();
@@ -1627,14 +1736,18 @@ impl PgConnection {
     }
 
     /// Completion: all object names of one schema in one query.
-    pub fn list_schema_objects(&self, schema: &str) -> anyhow::Result<Vec<MetaObject>> {
-        let mut client = self
-            .client
-            .lock()
-            .map_err(|e| anyhow::anyhow!("connection locked: {}", e))?;
-        let stmt = client
-            .prepare(
-                "SELECT * FROM ( \
+    /// `prefix` narrows the scan server-side (`ILIKE 'prefix%'`); `None`
+    /// loads the whole (capped) schema list.
+    pub fn list_schema_objects(
+        &self,
+        schema: &str,
+        prefix: Option<&str>,
+    ) -> anyhow::Result<Vec<MetaObject>> {
+        use crate::db::connection::escape_like_pattern;
+        let cap = crate::db::metadata::max_objects_per_schema();
+        let pattern = prefix.map(|p| format!("{}%", escape_like_pattern(p)));
+        let sql = format!(
+            "SELECT * FROM ( \
                    SELECT c.relname AS name, \
                           CASE c.relkind WHEN 'r' THEN 'TABLE' WHEN 'p' THEN 'TABLE' \
                                WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MVIEW' \
@@ -1643,18 +1756,34 @@ impl PgConnection {
                    FROM pg_catalog.pg_class c \
                    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
                    WHERE n.nspname = $1 AND c.relkind IN ('r','p','v','m','f','S') \
+                   {} \
                    UNION ALL \
                    SELECT p.proname, \
                           CASE p.prokind WHEN 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END \
                    FROM pg_catalog.pg_proc p \
                    JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
                    WHERE n.nspname = $1 \
-                 ) q ORDER BY 1 LIMIT 20000",
-            )
+                   {} \
+                 ) q ORDER BY 1 LIMIT {}",
+            pattern.as_ref().map(|_| "AND c.relname ILIKE $2").unwrap_or(""),
+            pattern.as_ref().map(|_| "AND p.proname ILIKE $2").unwrap_or(""),
+            cap,
+        );
+        let mut client = self
+            .client
+            .lock()
+            .map_err(|e| anyhow::anyhow!("connection locked: {}", e))?;
+        let stmt = client
+            .prepare(&sql)
             .map_err(|e| anyhow::anyhow!("{}", verbose_pg_error(&e)))?;
-        let rows = client
-            .query(&stmt, &[&schema])
-            .map_err(|e| anyhow::anyhow!("{}", verbose_pg_error(&e)))?;
+        let rows = match &pattern {
+            Some(pat) => client
+                .query(&stmt, &[&schema, &pat])
+                .map_err(|e| anyhow::anyhow!("{}", verbose_pg_error(&e)))?,
+            None => client
+                .query(&stmt, &[&schema])
+                .map_err(|e| anyhow::anyhow!("{}", verbose_pg_error(&e)))?,
+        };
         let mut out = Vec::new();
         for row in rows {
             let name: String = row.try_get(0).unwrap_or_default();
@@ -1695,7 +1824,7 @@ impl PgConnection {
                  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
                  JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid \
                  WHERE a.attnum > 0 AND NOT a.attisdropped \
-                 ORDER BY t.ord, a.attnum LIMIT 20000",
+                 ORDER BY t.ord, a.attnum LIMIT 5000",
             )
             .map_err(|e| anyhow::anyhow!("{}", verbose_pg_error(&e)))?;
         let keys: Vec<String> = refs.iter().map(pg_regclass_arg).collect();
@@ -1801,6 +1930,35 @@ pub(crate) fn pg_relation_select(schema: &str, table: &str) -> String {
     )
 }
 
+/// Diet preview SELECT for Postgres: explicit column list when the explorer
+/// already knows the columns, with unbounded TEXT/JSON/XML payloads
+/// truncated to 1k per value (`LEFT(col::text, 1000)`) so one wide row can't
+/// dominate the page. Falls back to `SELECT *` when columns aren't loaded
+/// yet (first visit).
+pub(crate) fn pg_preview_select(
+    schema: &str,
+    table: &str,
+    columns: Option<&[ColumnInfo]>,
+) -> String {
+    let base = format!("{}.{}", pg_quote_ident(schema), pg_quote_ident(table));
+    let Some(cols) = columns.filter(|c| !c.is_empty()) else {
+        return pg_relation_select(schema, table);
+    };
+    let list: Vec<String> = cols
+        .iter()
+        .map(|c| {
+            let q = pg_quote_ident(&c.name);
+            let t = c.data_type.to_ascii_uppercase();
+            if t.contains("TEXT") || t.contains("JSON") || t.contains("XML") {
+                format!("LEFT({}::text, 1000) AS {}", q, q)
+            } else {
+                q
+            }
+        })
+        .collect();
+    format!("SELECT {} FROM {}", list.join(", "), base)
+}
+
 /// Build the `EXPLAIN <sql>` statement (pure, testable).
 pub(crate) fn pg_explain_sql(inner_sql: &str) -> String {
     format!("EXPLAIN {}", inner_sql.trim().trim_end_matches(';').trim())
@@ -1832,8 +1990,11 @@ impl DbConnection for PgConnection {
         Ok(())
     }
     fn query_sessions(&self) -> anyhow::Result<Vec<DbSessionInfo>> {
+        // Diet list query: only the columns the F2 table shows, plus a
+        // 40-char query head for the SQL_ID slot. The full query text is
+        // NEVER fetched here (per-row `session_sql` pulls it on demand).
         let sql = "SELECT pid, usename, COALESCE(state,''), COALESCE(client_addr::text,''), \
-                   COALESCE(application_name,''), COALESCE(NULLIF(query,''),''), \
+                   COALESCE(application_name,''), LEFT(COALESCE(NULLIF(query,''),''), 40), \
                    backend_start::text \
                    FROM pg_stat_activity WHERE datname = current_database() \
                    AND pid <> pg_backend_pid() ORDER BY backend_start DESC";
@@ -1852,9 +2013,10 @@ impl DbConnection for PgConnection {
             let state: String = row.try_get(2).unwrap_or_default();
             let client_addr: String = row.try_get(3).unwrap_or_default();
             let app: String = row.try_get(4).unwrap_or_default();
-            let query: String = row.try_get(5).unwrap_or_default();
+            let query_head: String = row.try_get(5).unwrap_or_default();
             let started: String = row.try_get(6).unwrap_or_default();
-            let short_query: String = query.replace('\n', " ").chars().take(40).collect();
+            // Already capped server-side via LEFT(...,40); just flatten.
+            let short_query: String = query_head.replace('\n', " ");
             out.push(DbSessionInfo {
                 sid: pid,
                 serial: 0,
@@ -1870,6 +2032,9 @@ impl DbConnection for PgConnection {
     }
     fn session_sql(&self, info: &DbSessionInfo) -> anyhow::Result<String> {
         self.fetch_backend_query(info.sid)
+    }
+    fn session_sql_preview(&self, info: &DbSessionInfo) -> anyhow::Result<String> {
+        self.fetch_backend_query_capped(info.sid, 1000)
     }
     fn explain_plan(&self, sql: &str, max_rows: usize) -> QueryRow {
         self.run_explain(sql, max_rows)
@@ -1903,8 +2068,12 @@ impl DbConnection for PgConnection {
     fn current_schema(&self) -> anyhow::Result<String> {
         PgConnection::current_schema(self)
     }
-    fn list_schema_objects(&self, schema: &str) -> anyhow::Result<Vec<MetaObject>> {
-        PgConnection::list_schema_objects(self, schema)
+    fn list_schema_objects(
+        &self,
+        schema: &str,
+        prefix: Option<&str>,
+    ) -> anyhow::Result<Vec<MetaObject>> {
+        PgConnection::list_schema_objects(self, schema, prefix)
     }
     fn table_columns_batch(
         &self,

@@ -7,7 +7,7 @@ use crate::db::ddl::{self, DdlTarget, DescribedObject};
 use crate::db::metadata::{self, MetaKind, MetaMsg, MetaRequest, MetadataStore};
 use crate::db::perf::{self, PerfHistory, PerfSnapshot};
 use crate::db::postgres::{pg_quote_ident, PgConnection};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -1107,6 +1107,11 @@ pub struct Session {
     pub sql_loading: bool,
     /// Monotonic request id for F2 SQL loads (stale responses dropped).
     pub sql_req: u64,
+    /// Debounce deadline for the pending F2 SQL preload (`None` = no
+    /// preload scheduled). Arrow-key preloads only fire when the cursor
+    /// settles (`F2_SQL_DEBOUNCE_MS`), so fast scrolling issues one
+    /// capped fetch instead of one full fetch per row.
+    pub sql_debounce_until: Option<std::time::Instant>,
     /// True while a background F2 EXPLAIN is running.
     pub plan_loading: bool,
     /// Monotonic request id for F2 EXPLAIN loads (stale responses dropped).
@@ -1176,6 +1181,12 @@ pub struct Session {
     pub perf_history: PerfHistory,
     /// Cached F6 query results keyed by query index.
     pub perf_results: HashMap<usize, QueryRow>,
+    /// F6 query indexes whose primary DBA SQL previously failed with a
+    /// privilege/object error, so the cheaper fallback SQL runs directly
+    /// instead of paying for the failing primary on every refresh.
+    /// Cleared on (re)connect; a manual re-run (`Enter`/`R`) retries the
+    /// primary once in case grants were fixed.
+    pub perf_fallback_cache: HashSet<usize>,
     /// True while an F6 background refresh/query is running.
     pub perf_loading: bool,
     /// Shared latest request sequence so superseded rapid F6 cursor moves skip DB work.
@@ -1888,6 +1899,7 @@ impl Session {
             session_list_req: 0,
             sql_loading: false,
             sql_req: 0,
+            sql_debounce_until: None,
             plan_loading: false,
             plan_req: 0,
             explorer_schemas: Vec::new(),
@@ -1921,6 +1933,7 @@ impl Session {
             perf_snapshot_error: None,
             perf_history: PerfHistory::default(),
             perf_results: HashMap::new(),
+            perf_fallback_cache: HashSet::new(),
             perf_loading: false,
             perf_latest_seq: Arc::new(AtomicU64::new(0)),
         }
@@ -2070,6 +2083,10 @@ pub struct PerfMsg {
     pub query_idx: usize,
     pub snapshot: Option<Result<PerfSnapshot, String>>,
     pub query_result: Option<QueryRow>,
+    /// True when the worker ran the fallback SQL directly (primary known bad).
+    pub used_fallback: bool,
+    /// True when the primary SQL failed with a privilege/object error.
+    pub priv_failed: bool,
 }
 
 /// `(session_id, job_seq, result_row, is_final_for_job)`
@@ -2118,7 +2135,7 @@ pub struct SessionManager {
     pub max_rows: usize,
     /// Display string for NULL cells (from UiConfig.null_display).
     pub null_display: String,
-    /// F2 session browser auto-refresh interval, seconds (default 60, 0 = manual only).
+    /// F2 session browser auto-refresh interval, seconds (default 180, 0 = manual only).
     pub session_refresh_secs: u64,
 }
 
@@ -2225,9 +2242,11 @@ impl SessionManager {
             max_history: 1000,
             max_results_per_session: 200,
             autocommit: true,
-            max_rows: 10000,
+            // Wire diet default: 1000 rows total per query (was 10000).
+            // The CLI `--max-rows` / FROG_MAX_ROWS flag still raises it.
+            max_rows: 1000,
             null_display: "(NULL)".into(),
-            session_refresh_secs: 60,
+            session_refresh_secs: 180,
         }
     }
 
@@ -2726,7 +2745,11 @@ impl SessionManager {
         let id = self.sessions[idx].id;
         let conn_map = self.conn_map.clone();
         let result_tx = self.result_tx.clone();
-        let page_size = self.sessions[idx].page_size;
+        // First page doubles as the initial display: no COUNT(*) or
+        // re-execution to size the result — the +1 look-ahead row in the
+        // driver sets `truncated`, and Ctrl+F / auto-paging fetches the rest.
+        // The page itself is clamped so one round trip stays small on the wire.
+        let page_size = crate::db::connection::clamp_page_size(self.sessions[idx].page_size);
         let initial_limit = if self.max_rows > 0 {
             page_size.min(self.max_rows)
         } else {
@@ -2845,6 +2868,9 @@ impl SessionManager {
 
     /// Fetch the next page of results for the last SELECT query.
     /// New rows are appended to the last QueryRow in session.results.
+    /// The stored first page is reused (no re-execution from offset 0) and no
+    /// COUNT(*) is issued: `truncated` on the last page says whether more
+    /// rows may exist.
     pub fn fetch_next_page(&mut self) {
         let idx = self.active_idx;
         // Never overlap a page fetch with another page or a running query.
@@ -2877,11 +2903,14 @@ impl SessionManager {
             self.sessions[idx].pending_query = false;
             return;
         }
-        let allowed = if self.max_rows > 0 {
-            // current_offset < max_rows is guaranteed by the check above.
-            (self.max_rows - current_offset).min(page_size)
-        } else {
-            page_size
+        let allowed = {
+            let page = crate::db::connection::clamp_page_size(page_size);
+            if self.max_rows > 0 {
+                // current_offset < max_rows is guaranteed by the check above.
+                (self.max_rows - current_offset).min(page)
+            } else {
+                page
+            }
         };
 
         let seq = self.next_job_seq(idx);
@@ -3047,7 +3076,10 @@ impl SessionManager {
                     sess.perf_history = PerfHistory::default();
                     sess.perf_loading = false;
                     sess.perf_last_refresh = None;
-                    self.request_bootstrap(idx);
+                    sess.perf_fallback_cache.clear();
+                    // No eager metadata bootstrap: schemas/objects load lazily
+                    // on first completion use, so connecting never scans
+                    // ALL_OBJECTS / pg_class for users who never complete.
                 }
                 Err(err) => {
                     let sess = &mut self.sessions[idx];
@@ -3300,7 +3332,7 @@ impl SessionManager {
         );
     }
 
-    fn request_objects(&mut self, idx: usize, schemas: Vec<String>) {
+    fn request_objects(&mut self, idx: usize, schemas: Vec<(String, Option<String>)>) {
         let Some(conn) = self.connection_for(idx) else {
             return;
         };
@@ -3308,7 +3340,7 @@ impl SessionManager {
         let id = self.sessions[idx].id;
         let generation = self.sessions[idx].metadata.generation;
         let exec_lock = self.sessions[idx].exec_lock.clone();
-        for schema in schemas {
+        for (schema, prefix) in schemas {
             let key = format!("o:{}", metadata::norm_ident(dialect, &schema, false));
             if !self.sessions[idx].metadata.pending.insert(key) {
                 continue;
@@ -3321,6 +3353,7 @@ impl SessionManager {
                 generation,
                 MetaRequest::Objects {
                     schema: schema.clone(),
+                    prefix,
                 },
             );
         }
@@ -3378,7 +3411,7 @@ impl SessionManager {
         }
 
         let mut want_bootstrap = false;
-        let mut object_schemas: Vec<String> = Vec::new();
+        let mut object_schemas: Vec<(String, Option<String>)> = Vec::new();
         let mut column_refs: Vec<TableRef> = Vec::new();
 
         {
@@ -3406,7 +3439,21 @@ impl SessionManager {
                 };
                 if let Some(schema) = schema {
                     if store.objects_need_load(&schema) {
-                        object_schemas.push(schema);
+                        // No prefix when the qualifier is a full schema name:
+                        // the user wants the whole (capped) list.
+                        object_schemas.push((schema, None));
+                    }
+                } else if ctx.parts.len() == 1 {
+                    // A partial word that is not a schema name is most likely
+                    // a partial object name in the current schema — push the
+                    // prefix to the server so huge schemas transfer only the
+                    // matching rows instead of the full list.
+                    let q = &ctx.parts[0];
+                    if !current.is_empty()
+                        && !q.text.is_empty()
+                        && store.objects_need_load(&current)
+                    {
+                        object_schemas.push((current.clone(), Some(q.text.clone())));
                     }
                 }
             }
@@ -3480,7 +3527,6 @@ impl SessionManager {
                 MetaKind::Bootstrap {
                     current_schema,
                     schemas,
-                    objects,
                 } => {
                     sess.metadata.pending.remove("*");
                     let mut ok = true;
@@ -3498,23 +3544,20 @@ impl SessionManager {
                             ok = false;
                         }
                     }
-                    match objects {
-                        Ok((schema, objs)) => sess.metadata.put_objects(&schema, objs),
-                        Err(e) => {
-                            sess.metadata.mark_error(e);
-                            ok = false;
-                        }
-                    }
                     if ok {
                         sess.metadata.mark_ok();
                     }
                 }
-                MetaKind::Objects { schema, objects } => {
+                MetaKind::Objects {
+                    schema,
+                    complete,
+                    objects,
+                } => {
                     let key = format!("o:{}", sess.metadata.schema_key(&schema));
                     sess.metadata.pending.remove(&key);
                     match objects {
                         Ok(objs) => {
-                            sess.metadata.put_objects(&schema, objs);
+                            sess.metadata.put_objects(&schema, objs, complete);
                             sess.metadata.mark_ok();
                         }
                         Err(e) => sess.metadata.mark_error(e),
@@ -3717,7 +3760,7 @@ impl SessionManager {
             sess.set_status(msg);
         }
         self.clamp_session_cursor(idx);
-        self.load_selected_sql();
+        self.schedule_selected_sql();
     }
 
     /// Cycle the sort column (`s`): col0 → col1 → … → last → unsorted → col0…
@@ -3743,7 +3786,7 @@ impl SessionManager {
             sess.set_status(msg);
         }
         self.clamp_session_cursor(idx);
-        self.load_selected_sql();
+        self.schedule_selected_sql();
     }
 
     /// Toggle sort direction (`S`). No-op message when nothing is sorted.
@@ -3778,7 +3821,7 @@ impl SessionManager {
             }
         }
         self.clamp_session_cursor(idx);
-        self.load_selected_sql();
+        self.schedule_selected_sql();
     }
 
     /// Request an F2 list refresh in the background (never blocks the UI).
@@ -3880,12 +3923,17 @@ impl SessionManager {
     /// TUI loop; only requests when the browser is open and the TTL expired.
     /// Never blocks: the refresh runs on a worker thread.
     pub fn tick_session_view(&mut self) {
+        // Settle-debounce: a scheduled per-row preload whose deadline passed
+        // fires here (UI-thread cheap check; the fetch runs on a worker).
+        self.fire_due_sql();
         if self.sessions[self.active_idx].mode != SessionMode::SessionView {
             return;
         }
         if self.sessions[self.active_idx].pending_query
             || self.sessions[self.active_idx].paging
             || self.sessions[self.active_idx].session_list_loading
+            || self.sessions[self.active_idx].sql_loading
+            || self.sessions[self.active_idx].plan_loading
         {
             return;
         }
@@ -3914,9 +3962,60 @@ impl SessionManager {
             s.sql_scroll = 0;
             s.session_view_error = None;
             s.sql_loading = false;
+            s.sql_debounce_until = None;
             s.plan_loading = false;
         }
         self.request_session_list();
+    }
+
+    /// Debounce delay before a scheduled F2 SQL preload fires (ms). Rapid
+    /// arrow-key scrolling reschedules instead of fetching, so only the
+    /// settled row hits the wire — and in-flight loads are invalidated via
+    /// `sql_req` (stale worker results are dropped in `poll_f2`).
+    const F2_SQL_DEBOUNCE_MS: u64 = 250;
+
+    /// Schedule a debounced preload of the highlighted row's (capped) SQL.
+    /// Cancels any in-flight load by bumping `sql_req` so its late result
+    /// is dropped as stale. No-op outside SessionView.
+    pub fn schedule_selected_sql(&mut self) {
+        let idx = self.active_idx;
+        if self.sessions[idx].mode != SessionMode::SessionView {
+            return;
+        }
+        // Invalidate in-flight SQL so a fast scroll doesn't pay for rows
+        // nobody looks at; the worker result arrives stale and is dropped.
+        self.sessions[idx].sql_req = self.sessions[idx].sql_req.wrapping_add(1);
+        self.sessions[idx].sql_loading = false;
+        self.sessions[idx].sql_debounce_until = Some(
+            std::time::Instant::now() + std::time::Duration::from_millis(Self::F2_SQL_DEBOUNCE_MS),
+        );
+    }
+
+    /// Fire a due debounced preload (called from `tick_session_view` and
+    /// `poll_f2`). Skips while a query page is loading or another SQL fetch
+    /// is already in flight.
+    fn fire_due_sql(&mut self) {
+        let due = {
+            let sess = &self.sessions[self.active_idx];
+            match sess.sql_debounce_until {
+                Some(t) if t <= std::time::Instant::now() => true,
+                _ => false,
+            }
+        };
+        if !due {
+            return;
+        }
+        self.sessions[self.active_idx].sql_debounce_until = None;
+        let (in_view, busy) = {
+            let sess = &self.sessions[self.active_idx];
+            (
+                sess.mode == SessionMode::SessionView,
+                sess.pending_query || sess.paging || sess.sql_loading || sess.session_list_loading,
+            )
+        };
+        if in_view && !busy {
+            self.load_selected_sql();
+        }
     }
 
     /// Move the F2 highlight and preload that row's SQL in the background.
@@ -3932,7 +4031,9 @@ impl SessionManager {
         let next = cur.saturating_add(delta).clamp(0, len as isize - 1) as usize;
         if next != self.sessions[idx].session_view_cursor {
             self.sessions[idx].session_view_cursor = next;
-            self.load_selected_sql();
+            // Debounced: fires only when the cursor settles, so fast
+            // scrolling issues one capped fetch instead of one per row.
+            self.schedule_selected_sql();
         } else {
             // Cursor didn't move (already at top/bottom): only reload when we
             // have neither text nor a recorded failure for this row and no
@@ -3953,16 +4054,20 @@ impl SessionManager {
                 )
             };
             if !has_text && !has_error && !loading && !already_for_row {
-                self.load_selected_sql();
+                self.schedule_selected_sql();
             }
         }
     }
 
-    /// Load the full SQL text of the highlighted F2 row in the background.
-    /// Clears any previous plan; failures surface as a status message when
-    /// the worker result arrives. Reads from the visible (filtered/sorted)
-    /// list.
+    /// Load the capped preview (~1KB) of the highlighted F2 row in the
+    /// background. Clears any previous plan; failures surface as a status
+    /// message when the worker result arrives. Reads from the visible
+    /// (filtered/sorted) list. Full text is fetched only on demand
+    /// (`explain_selected`), so arrow-key scrolling never pulls CLOBs or
+    /// multi-MB query text over the wire.
     pub fn load_selected_sql(&mut self) {
+        // A direct load consumes any pending debounce (no double fetch).
+        self.sessions[self.active_idx].sql_debounce_until = None;
         let (info, label) = {
             let idx = self.active_idx;
             let cursor = self.sessions[idx].session_view_cursor;
@@ -4013,7 +4118,7 @@ impl SessionManager {
         let tx = self.f2sql_tx.clone();
         thread::spawn(move || {
             let _guard = exec_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let res = conn.session_sql(&info).map_err(|e| e.to_string());
+            let res = conn.session_sql_preview(&info).map_err(|e| e.to_string());
             let _ = tx.send(F2SqlMsg {
                 sid,
                 req,
@@ -4024,31 +4129,28 @@ impl SessionManager {
     }
 
     /// Run EXPLAIN for the highlighted F2 row's SQL in the background.
+    /// The worker fetches the FULL text on demand (`session_sql`) and then
+    /// explains it, so the arrow-key preload pane can stay capped (~1KB)
+    /// without truncating the explained statement. Idle rows (no SQL_ID)
+    /// are a no-op.
     pub fn explain_selected(&mut self) {
         let idx = self.active_idx;
-        if self.sessions[idx].plan_sql_text.is_none() {
-            // Idle rows (no SQL_ID) record `plan_sql_error`: do not loop back
-            // into `load_selected_sql` — there is nothing to EXPLAIN.
-            if self.sessions[idx].plan_sql_error.is_some() {
-                return;
-            }
-            if !self.sessions[idx].sql_loading {
-                self.load_selected_sql();
-                self.sessions[self.active_idx]
-                    .set_status("Loading SQL first — press Enter again to EXPLAIN");
-            }
+        // Idle rows record `plan_sql_error`: nothing to EXPLAIN.
+        if self.sessions[idx].plan_sql_error.is_some() {
             return;
         }
         if self.sessions[idx].plan_loading {
             return;
         }
-        let (sql, max_rows) = {
-            let sess = &self.sessions[idx];
-            match sess.plan_sql_text.clone() {
-                Some(t) if !t.trim().is_empty() => (t, sess.page_size),
-                _ => return,
-            }
+        let info = match self
+            .visible_session_list()
+            .get(self.sessions[idx].session_view_cursor)
+            .cloned()
+        {
+            Some(info) => info,
+            None => return,
         };
+        let max_rows = self.sessions[idx].page_size;
         let Some(conn) = self.active_connection() else {
             self.sessions[idx].set_status("Not connected. Use Ctrl+O to connect.");
             return;
@@ -4060,12 +4162,28 @@ impl SessionManager {
             let sess = &mut self.sessions[idx];
             sess.plan_req = req;
             sess.plan_loading = true;
+            sess.set_status("Loading full SQL + EXPLAIN…");
             sid = sess.id;
         }
         let tx = self.f2plan_tx.clone();
         thread::spawn(move || {
             let _guard = exec_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let result = conn.explain_plan(&sql, max_rows);
+            // Full (uncapped) text: EXPLAIN must see the whole statement.
+            let result = match conn.session_sql(&info) {
+                Ok(full) if !full.trim().is_empty() => conn.explain_plan(&full, max_rows),
+                Ok(_) => crate::db::connection::QueryRow::error(
+                    "Nothing to explain.".into(),
+                    0,
+                    0,
+                    max_rows,
+                ),
+                Err(e) => crate::db::connection::QueryRow::error(
+                    e.to_string(),
+                    0,
+                    0,
+                    max_rows,
+                ),
+            };
             let _ = tx.send(F2PlanMsg { sid, req, result });
         });
     }
@@ -4105,19 +4223,24 @@ impl SessionManager {
             let idx = self.active_idx;
             self.clamp_session_cursor(idx);
         }
-        // If the list just arrived and no SQL is loaded yet, load it.
-        // Guarded by `plan_for`: idle rows (no SQL_ID) resolve to an error
-        // which leaves `plan_sql_text` as None — without the label check we
-        // would spawn a failing load on every frame and the SQL/plan panes
-        // would flicker between "Loading…" states. A row is only (re)loaded
-        // when the highlight points at a label we have not attempted yet
-        // (or after an explicit `r`/`R`, which clears `plan_for`).
+        // If the list just arrived and no SQL is loaded yet, schedule it
+        // (debounced: fires when the cursor settles). Guarded by `plan_for`:
+        // idle rows (no SQL_ID) resolve to an error which leaves
+        // `plan_sql_text` as None — without the label check we would spawn a
+        // failing load on every frame and the SQL/plan panes would flicker
+        // between "Loading…" states. A row is only (re)loaded when the
+        // highlight points at a label we have not attempted yet (or after an
+        // explicit `r`/`R`, which clears `plan_for`). Skipped while a query
+        // page is loading so F2 never contends with the main result fetch.
         let need_sql = {
             let sess = &self.sessions[self.active_idx];
             if sess.mode != SessionMode::SessionView
                 || sess.session_list_cache.is_empty()
                 || sess.plan_sql_text.is_some()
                 || sess.sql_loading
+                || sess.pending_query
+                || sess.paging
+                || sess.sql_debounce_until.is_some()
             {
                 false
             } else if sess.plan_sql_error.is_some() {
@@ -4138,8 +4261,11 @@ impl SessionManager {
             }
         };
         if need_sql {
-            self.load_selected_sql();
+            self.schedule_selected_sql();
         }
+        // A debounce whose deadline passed while the list was loading fires
+        // now that the rows are in.
+        self.fire_due_sql();
         for _ in 0..16 {
             let msg = match self.f2sql_rx.try_recv() {
                 Ok(m) => m,
@@ -4994,20 +5120,26 @@ impl SessionManager {
     /// by `execute_query_paged`), or None when it has no row preview
     /// (indexes; Oracle sequences use a properties query instead — see the
     /// SEQUENCE arm). Pure and unit-tested.
-    fn explorer_preview_sql(
+    ///
+    /// When the explorer already knows the columns, pass them: the query
+    /// projects an explicit column list and truncates CLOB/TEXT payloads to
+    /// 1k per value instead of pulling full LOBs over the wire. `None`
+    /// falls back to `SELECT *` (first visit, columns not loaded yet).
+    fn explorer_preview_sql_diet(
         db_type: DbType,
         schema: &str,
         name: &str,
         kind: &str,
+        columns: Option<&[ColumnInfo]>,
     ) -> Option<String> {
         match kind {
             "TABLE" | "VIEW" | "MVIEW" | "FOREIGN TABLE" => Some(match db_type {
-                DbType::Oracle => format!(
-                    "SELECT * FROM {}.{}",
-                    crate::db::connection::ora_ident(schema),
-                    crate::db::connection::ora_ident(name)
+                DbType::Oracle => crate::db::connection::oracle_preview_select(
+                    schema, name, columns,
                 ),
-                DbType::Postgres => crate::db::postgres::pg_relation_select(schema, name),
+                DbType::Postgres => {
+                    crate::db::postgres::pg_preview_select(schema, name, columns)
+                }
             }),
             // Sequences have no table data: show live properties instead.
             // (NEXTVAL would advance the sequence — never preview that way.)
@@ -5019,7 +5151,11 @@ impl SessionManager {
                     schema.replace('\'', "''"),
                     name.replace('\'', "''")
                 ),
-                DbType::Postgres => crate::db::postgres::pg_relation_select(schema, name),
+                // Postgres sequences expose one row via the sequence relation;
+                // the diet still applies once columns are known.
+                DbType::Postgres => {
+                    crate::db::postgres::pg_preview_select(schema, name, columns)
+                }
             }),
             _ => None,
         }
@@ -5157,7 +5293,17 @@ impl SessionManager {
             Some(s) => s.name.clone(),
             None => return,
         };
-        let sql = match Self::explorer_preview_sql(db_type, &schema, &obj.name, &obj.kind) {
+        // Diet: when the column list is already cached (loaded alongside the
+        // tree node), project explicit columns and truncate CLOB/TEXT
+        // payloads to 1k per value instead of SELECT *-ing full LOBs.
+        // First visit (no columns yet) falls back to SELECT * for the page.
+        let sql = match Self::explorer_preview_sql_diet(
+            db_type,
+            &schema,
+            &obj.name,
+            &obj.kind,
+            obj.columns.as_deref(),
+        ) {
             Some(s) => s,
             None => return,
         };
@@ -5211,6 +5357,10 @@ impl SessionManager {
         });
     }
 
+    /// Load DDL/source for one explorer object in the background.
+    /// Stale-while-revalidate cache: an already-loaded `ddl` is never
+    /// refetched on cursor movement (only `d` / reload clears it), so
+    /// revisiting an object costs zero round trips.
     fn request_ddl(&mut self, sidx: usize, gidx: usize, tidx: usize) {
         let obj = match self.object_ref(sidx, gidx, tidx) {
             Some(o) => o.clone(),
@@ -5407,7 +5557,7 @@ impl SessionManager {
             self.sessions[idx].set_status("Not connected — press Ctrl+O to connect first");
             return false;
         }
-        self.start_ddl_load(target, SessionMode::Query);
+        self.start_ddl_load(target, SessionMode::Query, false);
         true
     }
 
@@ -5435,7 +5585,7 @@ impl SessionManager {
             name_quoted: true,
             kind_hint: Some(kind),
         };
-        self.start_ddl_load(target, SessionMode::DbExplorer);
+        self.start_ddl_load(target, SessionMode::DbExplorer, false);
         true
     }
 
@@ -5446,11 +5596,24 @@ impl SessionManager {
             return;
         };
         let ret = self.sessions[idx].ddl_return_mode.clone();
-        self.start_ddl_load(target, ret);
+        self.start_ddl_load(target, ret, true);
     }
 
-    fn start_ddl_load(&mut self, target: DdlTarget, return_mode: SessionMode) {
+    fn start_ddl_load(&mut self, target: DdlTarget, return_mode: SessionMode, force: bool) {
         let idx = self.active_idx;
+        // Stale-while-revalidate: reopening the same target reuses the cached
+        // DDL instead of hitting the database again. Explicit reload (`r`)
+        // passes `force` to bypass the cache.
+        if !force {
+            let sess = &mut self.sessions[idx];
+            if sess.ddl_target.as_ref() == Some(&target) && sess.ddl_object.is_some() {
+                sess.mode = SessionMode::ObjectDdl;
+                sess.ddl_loading = false;
+                sess.ddl_error = None;
+                sess.set_status("DDL from cache (press r to reload)");
+                return;
+            }
+        }
         let conn = self.active_connection();
         let (sid, req, exec_lock) = {
             let sess = &mut self.sessions[idx];
@@ -5510,8 +5673,27 @@ impl SessionManager {
 
     // ---------------- F6 Performance & DBA Dashboard ----------------
 
-    /// Auto-refresh cadence when live `a` mode is enabled in F6.
-    pub const PERF_AUTO_REFRESH_SECS: u64 = 5;
+    /// Auto-refresh cadence when live `a` mode is enabled in F6. 30s keeps a
+    /// live-ish dashboard while cutting steady-state wire bytes ~6x vs the
+    /// old 5s cadence (each tick is a snapshot + a full DBA query).
+    pub const PERF_AUTO_REFRESH_SECS: u64 = 30;
+
+    /// Row cap for F6 DBA queries. Diagnostic top-N queries already limit to
+    /// 30 in SQL; 100 bounds the un-limited ones (session lists) while still
+    /// filling the viewport several times over.
+    pub const PERF_MAX_ROWS: usize = 100;
+
+    /// Error fragments meaning "this DBA view is not visible to us" (missing
+    /// grant / object). Used to run the cheaper fallback SQL directly on
+    /// later refreshes instead of paying for the failing primary every tick.
+    fn perf_is_priv_error(err_txt: &str) -> bool {
+        err_txt.contains("ORA-00942")
+            || err_txt.contains("ORA-01031")
+            || err_txt.contains("42P01")
+            || err_txt.contains("42501")
+            || err_txt.to_ascii_lowercase().contains("does not exist")
+            || err_txt.to_ascii_lowercase().contains("permission denied")
+    }
 
     /// Enter the F6 Performance dashboard and kick off an initial snapshot +
     /// query run if connected.
@@ -5548,7 +5730,9 @@ impl SessionManager {
 
     /// Jump directly to DBA query `query_idx`. When `force_run` is true (e.g.
     /// `1`..`0` keys or `Enter`), always re-executes against the DB; otherwise
-    /// reuses a cached result if present.
+    /// reuses a cached result if present. A forced run also retries the
+    /// primary SQL once, clearing a cached privilege-fallback in case grants
+    /// were fixed since.
     pub fn select_perf_query(&mut self, query_idx: usize, force_run: bool) {
         let count = perf::perf_queries_for(self.active_db_type()).len();
         if count == 0 {
@@ -5565,6 +5749,9 @@ impl SessionManager {
                 sess.perf_col_scroll = 0;
                 sess.perf_sql_scroll = 0;
             }
+            if force_run {
+                sess.perf_fallback_cache.remove(&clamped);
+            }
         }
         let cached = self.sessions[idx].perf_results.contains_key(&clamped);
         if force_run || !cached {
@@ -5572,7 +5759,7 @@ impl SessionManager {
         }
     }
 
-    /// Toggle 5-second live `btop`-style auto-refresh (`a` in F6).
+    /// Toggle 30-second live `btop`-style auto-refresh (`a` in F6).
     pub fn toggle_perf_auto_refresh(&mut self) {
         let idx = self.active_idx;
         let on = {
@@ -5627,9 +5814,12 @@ impl SessionManager {
     }
 
     /// Spawn a background worker to run the selected F6 DBA query and
-    /// optionally refresh the top health snapshot.
+    /// optionally refresh the top health snapshot (skipped unless the F6 view
+    /// is actually visible, so background ticks never move bytes).
     pub fn refresh_performance(&mut self, include_snapshot: bool) {
         let idx = self.active_idx;
+        let include_snapshot =
+            include_snapshot && self.sessions[idx].mode == SessionMode::Performance;
         let db_type = self.active_db_type();
         let specs = perf::perf_queries_for(db_type);
         if specs.is_empty() {
@@ -5638,6 +5828,10 @@ impl SessionManager {
         let query_idx = self.sessions[idx].perf_cursor.min(specs.len() - 1);
         let spec = specs[query_idx];
         let conn = self.active_connection();
+        // A cached privilege failure means the primary is known-bad: run the
+        // fallback directly (one query instead of primary-then-fallback).
+        let use_fallback = self.sessions[idx].perf_fallback_cache.contains(&query_idx)
+            && spec.fallback_sql.is_some();
 
         let (sid, req, latest_seq, exec_lock) = {
             let sess = &mut self.sessions[idx];
@@ -5665,8 +5859,10 @@ impl SessionManager {
                         "Not connected. Use Ctrl+O to connect.".into(),
                         0,
                         0,
-                        200,
+                        Self::PERF_MAX_ROWS,
                     )),
+                    used_fallback: false,
+                    priv_failed: false,
                 });
                 return;
             };
@@ -5684,18 +5880,23 @@ impl SessionManager {
                 None
             };
 
-            let mut qr = c.execute_query(spec.sql, 200);
-            if qr.is_error {
+            let mut qr;
+            let mut priv_failed = false;
+            if use_fallback {
+                // Primary is known-bad for this session: one cheap query.
+                qr = c.execute_query(
+                    spec.fallback_sql.unwrap_or(spec.sql),
+                    Self::PERF_MAX_ROWS,
+                );
+            } else {
+                qr = c.execute_query(spec.sql, Self::PERF_MAX_ROWS);
+            }
+            if qr.is_error && !use_fallback {
                 let err_txt = qr.error_msg.as_deref().unwrap_or("");
-                let missing_obj_or_priv = err_txt.contains("ORA-00942")
-                    || err_txt.contains("ORA-01031")
-                    || err_txt.contains("42P01")
-                    || err_txt.contains("42501")
-                    || err_txt.to_ascii_lowercase().contains("does not exist")
-                    || err_txt.to_ascii_lowercase().contains("permission denied");
-                if missing_obj_or_priv {
+                if Self::perf_is_priv_error(err_txt) {
+                    priv_failed = true;
                     if let Some(fb) = spec.fallback_sql {
-                        qr = c.execute_query(fb, 200);
+                        qr = c.execute_query(fb, Self::PERF_MAX_ROWS);
                     }
                 }
                 if qr.is_error && c.db_type() == DbType::Oracle {
@@ -5711,6 +5912,8 @@ impl SessionManager {
                 query_idx,
                 snapshot,
                 query_result: Some(qr),
+                used_fallback: use_fallback,
+                priv_failed,
             });
         });
     }
@@ -5748,6 +5951,13 @@ impl SessionManager {
                 if cancelled {
                     sess.set_status("Performance query cancelled");
                 } else {
+                    // Remember privilege failures so the next refresh runs the
+                    // fallback directly (one query, not primary-then-fallback).
+                    // Only queries with a fallback opt in; a primary that
+                    // recovers is retried via manual re-run (cache cleared).
+                    if msg.priv_failed && !msg.used_fallback {
+                        sess.perf_fallback_cache.insert(msg.query_idx);
+                    }
                     sess.perf_results.insert(msg.query_idx, qr);
                 }
             }
@@ -5773,6 +5983,27 @@ mod tests {
     use super::*;
     use crate::db::completion::{CompletionItem, CompletionPopup, ItemKind};
     use crate::db::connection::{MetaObject, MetaObjectKind};
+
+    #[test]
+    fn perf_priv_error_detection_covers_both_backends() {
+        assert!(SessionManager::perf_is_priv_error(
+            "ORA-00942: table or view does not exist"
+        ));
+        assert!(SessionManager::perf_is_priv_error(
+            "ORA-01031: insufficient privileges"
+        ));
+        assert!(SessionManager::perf_is_priv_error(
+            "relation \"pg_stat_statements\" does not exist"
+        ));
+        assert!(SessionManager::perf_is_priv_error(
+            "permission denied for table pg_stat_activity (SQLSTATE 42501)"
+        ));
+        assert!(SessionManager::perf_is_priv_error(
+            "ERROR: relation \"x\" does not exist (42P01)"
+        ));
+        assert!(!SessionManager::perf_is_priv_error("ORA-12170: TNS timeout"));
+        assert!(!SessionManager::perf_is_priv_error("connection refused"));
+    }
 
     fn fake_group(key: &str, objects: Vec<ExplorerTable>) -> ExplorerGroup {
         ExplorerGroup {
@@ -5841,6 +6072,7 @@ mod tests {
                     name: "EMP".into(),
                     kind: MetaObjectKind::Table,
                 }],
+                true,
             );
             sess.metadata.put_columns(
                 "SCOTT",
@@ -6012,25 +6244,97 @@ mod tests {
     #[test]
     fn explorer_preview_sql_per_kind() {
         // Row-bearing relations use a base SELECT; paging adds LIMIT/OFFSET.
-        let ora_tbl = SessionManager::explorer_preview_sql(DbType::Oracle, "SCOTT", "EMP", "TABLE");
+        // No cached columns yet -> SELECT * fallback.
+        let ora_tbl =
+            SessionManager::explorer_preview_sql_diet(DbType::Oracle, "SCOTT", "EMP", "TABLE", None);
         assert_eq!(ora_tbl.as_deref(), Some("SELECT * FROM SCOTT.EMP"));
-        let pg_tbl =
-            SessionManager::explorer_preview_sql(DbType::Postgres, "public", "emp", "MVIEW");
+        let pg_tbl = SessionManager::explorer_preview_sql_diet(
+            DbType::Postgres,
+            "public",
+            "emp",
+            "MVIEW",
+            None,
+        );
         assert_eq!(pg_tbl.as_deref(), Some("SELECT * FROM \"public\".\"emp\""));
         // Indexes have no row preview; code neither.
         assert_eq!(
-            SessionManager::explorer_preview_sql(DbType::Postgres, "public", "i", "INDEX"),
+            SessionManager::explorer_preview_sql_diet(
+                DbType::Postgres,
+                "public",
+                "i",
+                "INDEX",
+                None
+            ),
             None
         );
         assert_eq!(
-            SessionManager::explorer_preview_sql(DbType::Oracle, "SCOTT", "P", "PROCEDURE"),
+            SessionManager::explorer_preview_sql_diet(
+                DbType::Oracle,
+                "SCOTT",
+                "P",
+                "PROCEDURE",
+                None
+            ),
             None
         );
         // Sequences preview properties (never NEXTVAL).
-        let seq = SessionManager::explorer_preview_sql(DbType::Oracle, "SCOTT", "SEQ", "SEQUENCE")
-            .unwrap();
+        let seq =
+            SessionManager::explorer_preview_sql_diet(DbType::Oracle, "SCOTT", "SEQ", "SEQUENCE", None)
+                .unwrap();
         assert!(seq.contains("ALL_SEQUENCES"));
         assert!(!seq.contains("NEXTVAL"));
+    }
+
+    #[test]
+    fn explorer_preview_sql_diet_truncates_wide_columns() {
+        // Cached columns -> explicit list, wide payloads truncated to 1k.
+        let cols = vec![
+            ColumnInfo {
+                name: "ID".into(),
+                data_type: "NUMBER".into(),
+                nullable: false,
+            },
+            ColumnInfo {
+                name: "BODY".into(),
+                data_type: "CLOB".into(),
+                nullable: true,
+            },
+        ];
+        let ora = SessionManager::explorer_preview_sql_diet(
+            DbType::Oracle,
+            "SCOTT",
+            "DOCS",
+            "TABLE",
+            Some(&cols),
+        )
+        .unwrap();
+        assert!(ora.contains("ID"), "{}", ora);
+        assert!(ora.contains("DBMS_LOB.SUBSTR"), "{}", ora);
+        assert!(!ora.contains("SELECT *"), "{}", ora);
+
+        let pg_cols = vec![
+            ColumnInfo {
+                name: "id".into(),
+                data_type: "integer".into(),
+                nullable: false,
+            },
+            ColumnInfo {
+                name: "payload".into(),
+                data_type: "text".into(),
+                nullable: true,
+            },
+        ];
+        let pg = SessionManager::explorer_preview_sql_diet(
+            DbType::Postgres,
+            "public",
+            "events",
+            "TABLE",
+            Some(&pg_cols),
+        )
+        .unwrap();
+        assert!(pg.contains("\"id\""), "{}", pg);
+        assert!(pg.contains("LEFT("), "{}", pg);
+        assert!(!pg.contains("SELECT *"), "{}", pg);
     }
 
     #[test]
@@ -6695,12 +6999,18 @@ mod tests {
     #[test]
     fn explorer_preview_sql_quotes_mixed_case_oracle_identifiers() {
         assert_eq!(
-            SessionManager::explorer_preview_sql(DbType::Oracle, "SCOTT", "myTable", "TABLE")
-                .as_deref(),
+            SessionManager::explorer_preview_sql_diet(
+                DbType::Oracle,
+                "SCOTT",
+                "myTable",
+                "TABLE",
+                None
+            )
+            .as_deref(),
             Some("SELECT * FROM SCOTT.\"myTable\"")
         );
         assert_eq!(
-            SessionManager::explorer_preview_sql(DbType::Oracle, "SCOTT", "EMP", "TABLE")
+            SessionManager::explorer_preview_sql_diet(DbType::Oracle, "SCOTT", "EMP", "TABLE", None)
                 .as_deref(),
             Some("SELECT * FROM SCOTT.EMP")
         );
@@ -7018,5 +7328,36 @@ mod tests {
             sm.sessions[0].selected_table_text(true, true).as_deref(),
             Some("Column\tRow 1\nA\ta1")
         );
+    }
+
+    #[test]
+    fn f2_sql_preload_is_debounced_and_cancels_in_flight() {
+        let mut sm = SessionManager::new();
+        // Fresh default: 180s auto-refresh (0 = manual only still).
+        assert_eq!(sm.session_refresh_secs, 180);
+        sm.sessions[0].mode = SessionMode::SessionView;
+        // No-op outside SessionView.
+        sm.sessions[0].mode = SessionMode::Query;
+        sm.schedule_selected_sql();
+        assert!(sm.sessions[0].sql_debounce_until.is_none());
+        sm.sessions[0].mode = SessionMode::SessionView;
+        // Schedule invalidates any in-flight load via sql_req bump.
+        let before = sm.sessions[0].sql_req;
+        sm.sessions[0].sql_loading = true;
+        sm.schedule_selected_sql();
+        assert!(sm.sessions[0].sql_req == before.wrapping_add(1));
+        assert!(!sm.sessions[0].sql_loading);
+        assert!(sm.sessions[0].sql_debounce_until.is_some());
+        // Not due yet: nothing fires, debounce stays armed.
+        sm.fire_due_sql();
+        assert!(sm.sessions[0].sql_debounce_until.is_some());
+        // Expired deadline with no connection: load attempt clears the
+        // debounce and records the failure (no panic, no thread needed
+        // beyond the early return).
+        sm.sessions[0].sql_debounce_until =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
+        sm.sessions[0].sql_loading = false;
+        sm.fire_due_sql();
+        assert!(sm.sessions[0].sql_debounce_until.is_none());
     }
 }

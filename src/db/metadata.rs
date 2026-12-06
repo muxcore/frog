@@ -15,13 +15,46 @@ use std::sync::{mpsc::Sender, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How long a cache level stays fresh. Stale entries are still served while a
-/// refresh runs in the background (stale-while-revalidate).
-pub const METADATA_TTL: Duration = Duration::from_secs(600);
+/// refresh runs in the background (stale-while-revalidate). 30 minutes keeps
+/// steady-state catalog traffic near zero; DDL bumps the generation and
+/// invalidates immediately, and `FROG_META_TTL_SECS` overrides the default.
+pub const METADATA_TTL: Duration = Duration::from_secs(1800);
+
+/// Override the metadata TTL (seconds). Values <= 0 are ignored.
+pub fn metadata_ttl() -> Duration {
+    std::env::var("FROG_META_TTL_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(METADATA_TTL)
+}
 
 /// Hard caps: a huge schema must degrade to lazy mode, never hang or exhaust
 /// memory. Object lists are capped per schema in the query itself too.
-pub const MAX_OBJECTS_PER_SCHEMA: usize = 20_000;
-pub const MAX_CACHED_COLUMNS: usize = 100_000;
+/// Defaults are intentionally small (completion only needs the top of the
+/// alphabet + server-side LIKE filtering); `FROG_META_MAX_OBJECTS` and
+/// `FROG_META_MAX_COLUMNS` raise them per site when needed.
+pub const MAX_OBJECTS_PER_SCHEMA: usize = 5_000;
+pub const MAX_CACHED_COLUMNS: usize = 20_000;
+
+/// Effective per-schema object cap (env-overridable).
+pub fn max_objects_per_schema() -> usize {
+    std::env::var("FROG_META_MAX_OBJECTS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(MAX_OBJECTS_PER_SCHEMA)
+}
+
+/// Effective total cached-column cap (env-overridable).
+pub fn max_cached_columns() -> usize {
+    std::env::var("FROG_META_MAX_COLUMNS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(MAX_CACHED_COLUMNS)
+}
 
 /// Normalize an identifier for cache keys and matching.
 /// Oracle folds unquoted identifiers to uppercase, Postgres to lowercase.
@@ -41,6 +74,10 @@ pub fn norm_ident(dialect: DbType, name: &str, quoted: bool) -> String {
 pub struct SchemaObjects {
     pub entries: Vec<MetaObject>,
     pub loaded_at: Instant,
+    /// True only for an unfiltered load. A `LIKE`-filtered (prefix) load is
+    /// cached for immediate reuse but still counts as needing a full load, so
+    /// a partial result can never poison the cache.
+    pub complete: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -137,7 +174,9 @@ impl MetadataStore {
         let key = self.schema_key(schema);
         match self.objects.get(&key) {
             None => true,
-            Some(o) => o.loaded_at.elapsed() > METADATA_TTL,
+            // A filtered (prefix) load is never treated as a full load, and
+            // entries older than the TTL are refreshed in the background.
+            Some(o) => !o.complete || o.loaded_at.elapsed() > metadata_ttl(),
         }
     }
 
@@ -145,7 +184,7 @@ impl MetadataStore {
         let key = (self.schema_key(schema), self.table_key(table, false));
         match self.columns.get(&key) {
             None => true,
-            Some(c) => c.loaded_at.elapsed() > METADATA_TTL,
+            Some(c) => c.loaded_at.elapsed() > metadata_ttl(),
         }
     }
 
@@ -219,15 +258,24 @@ impl MetadataStore {
         self.schemas_at = Some(Instant::now());
     }
 
-    pub fn put_objects(&mut self, schema: &str, mut entries: Vec<MetaObject>) {
+    pub fn put_objects(&mut self, schema: &str, mut entries: Vec<MetaObject>, complete: bool) {
         entries.sort_by(|a, b| a.name.cmp(&b.name));
-        entries.truncate(MAX_OBJECTS_PER_SCHEMA);
+        entries.truncate(max_objects_per_schema());
         let key = self.schema_key(schema);
+        // Never let a partial (prefix-filtered) load overwrite a complete one.
+        if !complete {
+            if let Some(existing) = self.objects.get(&key) {
+                if existing.complete {
+                    return;
+                }
+            }
+        }
         self.objects.insert(
             key,
             SchemaObjects {
                 entries,
                 loaded_at: Instant::now(),
+                complete,
             },
         );
     }
@@ -254,8 +302,9 @@ impl MetadataStore {
     }
 
     fn enforce_column_cap(&mut self) {
+        let cap = max_cached_columns();
         let total: usize = self.columns.values().map(|c| c.columns.len()).sum();
-        if total <= MAX_CACHED_COLUMNS {
+        if total <= cap {
             return;
         }
         // Evict whole tables, oldest first.
@@ -267,7 +316,7 @@ impl MetadataStore {
         keys.sort_by_key(|(_, t)| *t);
         let mut total = total;
         for (key, _) in keys {
-            if total <= MAX_CACHED_COLUMNS {
+            if total <= cap {
                 break;
             }
             if let Some(removed) = self.columns.remove(&key) {
@@ -294,10 +343,17 @@ impl MetadataStore {
 
 #[derive(Debug)]
 pub enum MetaRequest {
-    /// Current schema + schema list + objects of the current schema.
+    /// Current schema + schema list only. Object names are loaded lazily per
+    /// schema (with an optional server-side prefix filter) the first time
+    /// completion actually needs them, so merely connecting never scans
+    /// `ALL_OBJECTS` / `pg_class`.
     Bootstrap,
     Objects {
         schema: String,
+        /// Plain-text name prefix; pushed down to a server-side `LIKE`
+        /// filter so huge schemas transfer only matching rows. `None`
+        /// loads the whole (capped) schema list.
+        prefix: Option<String>,
     },
     Columns {
         refs: Vec<TableRef>,
@@ -310,10 +366,11 @@ pub enum MetaKind {
     Bootstrap {
         current_schema: Result<String, String>,
         schemas: Result<Vec<String>, String>,
-        objects: Result<(String, Vec<MetaObject>), String>,
     },
     Objects {
         schema: String,
+        /// True when the load was unfiltered and may serve as the full cache.
+        complete: bool,
         objects: Result<Vec<MetaObject>, String>,
     },
     Columns {
@@ -351,21 +408,16 @@ pub fn spawn_meta_job(
                 MetaRequest::Bootstrap => {
                     let current_schema = conn.current_schema().map_err(|e| e.to_string());
                     let schemas = conn.list_schemas().map_err(|e| e.to_string());
-                    let objects = match &current_schema {
-                        Ok(cs) => conn
-                            .list_schema_objects(cs)
-                            .map(|objs| (cs.clone(), objs))
-                            .map_err(|e| e.to_string()),
-                        Err(e) => Err(e.clone()),
-                    };
                     MetaKind::Bootstrap {
                         current_schema,
                         schemas,
-                        objects,
                     }
                 }
-                MetaRequest::Objects { schema } => MetaKind::Objects {
-                    objects: conn.list_schema_objects(&schema).map_err(|e| e.to_string()),
+                MetaRequest::Objects { schema, prefix } => MetaKind::Objects {
+                    complete: prefix.is_none(),
+                    objects: conn
+                        .list_schema_objects(&schema, prefix.as_deref())
+                        .map_err(|e| e.to_string()),
                     schema,
                 },
                 MetaRequest::Columns {
@@ -449,6 +501,28 @@ mod tests {
         assert!(is_ddl("/* x */ alter table t add b number"));
         assert!(!is_ddl("select * from t"));
         assert!(!is_ddl("insert into t values (1)"));
+    }
+
+    #[test]
+    fn partial_object_load_never_poisons_full_cache() {
+        use crate::db::connection::{MetaObject, MetaObjectKind};
+        let obj = |name: &str| MetaObject {
+            schema: "SCOTT".into(),
+            name: name.into(),
+            kind: MetaObjectKind::Table,
+        };
+        let mut store = MetadataStore::default();
+        // A prefix-filtered load is cached but still counts as needing load.
+        store.put_objects("SCOTT", vec![obj("EMP")], false);
+        assert!(store.objects_need_load("SCOTT"));
+        assert_eq!(store.objects_for("SCOTT", false).unwrap().len(), 1);
+        // A partial load never overwrites a complete one.
+        store.put_objects("SCOTT", vec![obj("EMP"), obj("DEPT")], true);
+        assert!(!store.objects_need_load("SCOTT"));
+        assert_eq!(store.objects_for("SCOTT", false).unwrap().len(), 2);
+        store.put_objects("SCOTT", vec![obj("EMP")], false);
+        assert!(!store.objects_need_load("SCOTT"));
+        assert_eq!(store.objects_for("SCOTT", false).unwrap().len(), 2);
     }
 
     #[test]

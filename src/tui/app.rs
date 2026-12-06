@@ -4284,7 +4284,7 @@ impl App {
         self.session_manager
             .active_session_mut()
             .session_view_cursor = idx;
-        self.session_manager.load_selected_sql();
+        self.session_manager.schedule_selected_sql();
     }
 
     fn session_sql_max_scroll(&self) -> usize {
@@ -5421,7 +5421,7 @@ impl App {
                                 self.session_manager
                                     .active_session_mut()
                                     .session_view_cursor = idx;
-                                self.session_manager.load_selected_sql();
+                                self.session_manager.schedule_selected_sql();
                             }
                         }
                     }

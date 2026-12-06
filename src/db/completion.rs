@@ -1068,6 +1068,7 @@ mod tests {
                     kind: MetaObjectKind::View,
                 },
             ],
+            true,
         );
         store.put_columns(
             "SCOTT",

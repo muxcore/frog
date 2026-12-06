@@ -45,12 +45,15 @@ descriptor belongs to its backend (switching backend drops its host/port).\n\
     PGHOST=db1.local PGPORT=5432 PGDATABASE=myapp PGUSER=scott PGPASSWORD=tiger\n\
     PGSSLMODE=require (disable|prefer|allow|require|verify-ca|verify-full;\n\
         FROG_SSLMODE alias; default disable; require+ for managed/hostssl servers)\n\
+        (disable skips the TLS handshake entirely — use it on trusted LANs)\n\
 \n\
   Other:\n\
-    FROG_CONFIG=~/.config/frog/prod.yml  FROG_MAX_ROWS=10000  FROG_NO_AUTOCOMMIT=true\n\
+    FROG_CONFIG=~/.config/frog/prod.yml  FROG_MAX_ROWS=1000  FROG_NO_AUTOCOMMIT=true\n\
     -c/--connection NAME (FROG_CONNECTION): saved entry from config.yml connections[]\n\
     FROG_SESSION_REFRESH_SECS=60 (F2 auto-refresh, seconds; 0 = manual only)\n\
     FROG_CLIPBOARD_CMD='clip.exe' (custom copy helper; auto-detected on WSL/Windows)\n\
+    FROG_MAX_VALUE_BYTES=2000 (per-value display/wire cap; […truncated N bytes] past it)\n\
+    FROG_SSLMODE=disable saves the TLS handshake bytes on trusted LANs (default)\n\
 \n\
   A .env file in the startup directory is read as a fallback for all of the above.\n"
 )]
@@ -85,13 +88,13 @@ pub struct CliArgs {
     #[arg(short = 'c', long, env = "FROG_CONNECTION")]
     pub connection: Option<String>,
 
-    #[arg(long, env = "FROG_MAX_ROWS", default_value = "10000")]
+    #[arg(long, env = "FROG_MAX_ROWS", default_value = "1000")]
     pub max_rows: usize,
 
     #[arg(short = 'n', long, env = "FROG_NO_AUTOCOMMIT")]
     pub no_autocommit: bool,
 
-    /// How often the F2 session browser auto-refreshes, in seconds (default 60).
+    /// How often the F2 session browser auto-refreshes, in seconds (default 180).
     /// 0 disables auto-refresh (manual refresh with R).
     #[arg(long = "session-refresh-secs", env = "FROG_SESSION_REFRESH_SECS")]
     pub session_refresh_secs: Option<u64>,
@@ -138,7 +141,7 @@ pub struct DefaultsConfig {
     pub max_rows: Option<usize>,
     pub autocommit: Option<bool>,
     pub max_history: Option<usize>,
-    /// F2 session browser auto-refresh interval in seconds (default 60, 0 = manual only).
+    /// F2 session browser auto-refresh interval in seconds (default 180, 0 = manual only).
     /// Accepts `session_refresh` as a YAML alias for convenience.
     #[serde(default, alias = "session_refresh")]
     pub session_refresh_secs: Option<u64>,
@@ -298,7 +301,7 @@ impl Config {
             .and_then(|d| d.max_history)
             .unwrap_or(1000);
 
-        // F2 session browser auto-refresh interval, seconds. Default 60, 0 = manual only.
+        // F2 session browser auto-refresh interval, seconds. Default 180, 0 = manual only.
         // Precedence: CLI flag / FROG_SESSION_REFRESH_SECS env > FROG_SESSION_REFRESH
         // env alias > .env (either key) > config.yml defaults.session_refresh_secs
         // (alias: session_refresh) > built-in default.
@@ -339,7 +342,7 @@ impl Config {
                     .and_then(|c| c.defaults.as_ref())
                     .and_then(|d| d.session_refresh_secs)
             })
-            .unwrap_or(60);
+            .unwrap_or(180);
 
         // Custom clipboard copy helper (reads text on stdin).
         // Precedence: FROG_CLIPBOARD_CMD env > .env > config.yml defaults.clipboard_command.
