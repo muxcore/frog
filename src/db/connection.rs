@@ -264,6 +264,18 @@ pub trait DbConnection: Send + Sync {
     }
     /// Explain plan for an arbitrary SQL statement, as a displayable result.
     fn explain_plan(&self, sql: &str, max_rows: usize) -> QueryRow;
+    /// Explain plan for a session entry (F2 session browser).
+    /// Defaults to fetching the session's SQL text and running `explain_plan`;
+    /// Oracle overrides this to read the actual cached cursor plan via
+    /// `DBMS_XPLAN.DISPLAY_CURSOR(sql_id, sql_child_number, 'TYPICAL')` and
+    /// only falls back to `EXPLAIN PLAN FOR` if the cursor plan is unavailable.
+    fn explain_session(&self, info: &DbSessionInfo, max_rows: usize) -> QueryRow {
+        match self.session_sql(info) {
+            Ok(full) if !full.trim().is_empty() => self.explain_plan(&full, max_rows),
+            Ok(_) => QueryRow::error("Nothing to explain.".into(), 0, 0, max_rows),
+            Err(e) => QueryRow::error(e.to_string(), 0, 0, max_rows),
+        }
+    }
     /// F12 DB explorer: schemas/users visible to us (capped for big DBs).
     fn list_schemas(&self) -> anyhow::Result<Vec<String>>;
     /// F12 DB explorer: type-group folders present in one schema, as
@@ -840,7 +852,7 @@ impl OracleConnection {
     pub fn query_v_session(&self) -> Result<Vec<DbSessionInfo>, anyhow::Error> {
         let sql = r#"
             SELECT s.sid, s.serial#, s.username, s.status,
-                   s.machine, s.program, s.sql_id,
+                   s.machine, s.program, s.sql_id, s.sql_child_number,
                    TO_CHAR(s.logon_time, 'YYYY-MM-DD HH24:MI:SS') AS logon_time
             FROM v$session s
             WHERE s.type != 'BACKGROUND'
@@ -861,6 +873,7 @@ impl OracleConnection {
                 machine: row.get("MACHINE").unwrap_or_default(),
                 program: row.get("PROGRAM").unwrap_or_default(),
                 sql_id: row.get("SQL_ID").unwrap_or_default(),
+                sql_child_number: row.get("SQL_CHILD_NUMBER").unwrap_or(None),
                 logon_time: row.get("LOGON_TIME").unwrap_or_default(),
             });
         }
@@ -947,6 +960,48 @@ impl OracleConnection {
             let short: Option<String> = row.get(2).unwrap_or(None);
             if let Some(t) = short.filter(|t| !t.trim().is_empty()) {
                 return Ok(truncate_display_value(t));
+            }
+        }
+        Err(anyhow::anyhow!(
+            "SQL text for SQL_ID '{}' not found in V$SQL (aged out or no access)",
+            id
+        ))
+    }
+
+    /// Uncapped full SQL text for a session entry, resolved through `V$SQL`
+    /// by `SQL_ID` (used as fallback for `EXPLAIN PLAN`, which requires the
+    /// complete, untruncated statement without display markers).
+    pub fn session_sql_full_text(&self, info: &DbSessionInfo) -> anyhow::Result<String> {
+        let id = info.sql_id.trim();
+        if id.is_empty() {
+            return Err(anyhow::anyhow!(
+                "session {}/{} has no current SQL (idle)",
+                info.sid,
+                info.serial
+            ));
+        }
+        if !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err(anyhow::anyhow!("unexpected SQL_ID value"));
+        }
+        let sql = format!(
+            "SELECT SQL_FULLTEXT, SQL_TEXT FROM V$SQL WHERE SQL_ID = '{}' AND ROWNUM = 1",
+            id
+        );
+        let mut stmt = self
+            .conn
+            .statement(&sql)
+            .build()
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        let rows = stmt.query(&[]).map_err(|e| anyhow::anyhow!("{}", e))?;
+        for row_result in rows {
+            let row = row_result.map_err(|e| anyhow::anyhow!("{}", e))?;
+            let full: Option<String> = row.get(0).unwrap_or(None);
+            if let Some(t) = full.filter(|t| !t.trim().is_empty()) {
+                return Ok(t);
+            }
+            let short: Option<String> = row.get(1).unwrap_or(None);
+            if let Some(t) = short.filter(|t| !t.trim().is_empty()) {
+                return Ok(t);
             }
         }
         Err(anyhow::anyhow!(
@@ -2292,6 +2347,81 @@ impl OracleConnection {
         result
     }
 
+    /// Explain plan for a live Oracle session (TOAD-style): reads the actual
+    /// cached execution plan from the shared pool via `DBMS_XPLAN.DISPLAY_CURSOR`
+    /// using the session's `SQL_ID` and `SQL_CHILD_NUMBER`. This works across
+    /// schemas, privileges, long SQL (>2KB), and bind types where re-parsing
+    /// with `EXPLAIN PLAN FOR` fails. Falls back to `EXPLAIN PLAN` on the
+    /// untruncated `SQL_FULLTEXT` if `DISPLAY_CURSOR` is unavailable or aged out.
+    pub fn explain_session_cursor(&self, info: &DbSessionInfo, max_rows: usize) -> QueryRow {
+        let start = std::time::Instant::now();
+        let elapsed = || start.elapsed().as_millis() as u64;
+        let id = info.sql_id.trim();
+        if id.is_empty() {
+            return QueryRow::error(
+                format!("session {}/{} has no current SQL (idle)", info.sid, info.serial),
+                elapsed(),
+                0,
+                max_rows,
+            );
+        }
+        if !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return QueryRow::error("unexpected SQL_ID value".into(), elapsed(), 0, max_rows);
+        }
+
+        // 1. Try DBMS_XPLAN.DISPLAY_CURSOR with the session's exact child cursor.
+        let primary_sql = oracle_display_cursor_sql(id, info.sql_child_number);
+        let cursor_err = match Self::do_query(self, &primary_sql, max_rows, None) {
+            Ok(data) => match display_cursor_soft_error(&data.1) {
+                None => return QueryRow::from_query(data, elapsed(), 0, max_rows),
+                Some(msg) => Some(msg),
+            },
+            Err(e) => Some(clean_error(&e)),
+        };
+
+        // 2. If a specific child number was missing/invalidated, try NULL
+        //    (any cached child cursor for this SQL_ID).
+        if info.sql_child_number.is_some()
+            && !cursor_err
+                .as_deref()
+                .map(|m| m.to_ascii_lowercase().contains("has no select privilege"))
+                .unwrap_or(false)
+        {
+            let any_child_sql = oracle_display_cursor_sql(id, None);
+            match Self::do_query(self, &any_child_sql, max_rows, None) {
+                Ok(data) => {
+                    if display_cursor_soft_error(&data.1).is_none() {
+                        return QueryRow::from_query(data, elapsed(), 0, max_rows);
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+
+        // 3. Fallback: EXPLAIN PLAN FOR on the full, untruncated SQL_FULLTEXT.
+        let fallback = match self.session_sql_full_text(info) {
+            Ok(full) if !full.trim().is_empty() => self.explain_plan_for(&full, max_rows),
+            Ok(_) => QueryRow::error("Nothing to explain.".into(), elapsed(), 0, max_rows),
+            Err(e) => QueryRow::error(e.to_string(), elapsed(), 0, max_rows),
+        };
+        if !fallback.is_error {
+            return fallback;
+        }
+        // Both DISPLAY_CURSOR and EXPLAIN PLAN failed: include both reasons so
+        // missing V$SQL_PLAN privileges or aged-out cursors are obvious.
+        let fb_msg = fallback
+            .error_msg
+            .unwrap_or_else(|| "EXPLAIN PLAN failed".into());
+        let combined = match cursor_err {
+            Some(ce) if !ce.is_empty() => format!(
+                "DISPLAY_CURSOR unavailable ({})\nFallback EXPLAIN PLAN failed: {}",
+                ce, fb_msg
+            ),
+            _ => fb_msg,
+        };
+        QueryRow::error(combined, elapsed(), 0, max_rows)
+    }
+
     /// F4 Toad-style Describe: resolve `[schema.]object` (including synonyms,
     /// cross-schema indexes/views/tables, and `package.member` calls) and
     /// generate its full DDL script.
@@ -2859,6 +2989,51 @@ pub(crate) fn oracle_explain_sql(inner_sql: &str, stmt_id: &str) -> String {
     )
 }
 
+/// Build the `DBMS_XPLAN.DISPLAY_CURSOR` query for an Oracle session's
+/// `SQL_ID` and optional `SQL_CHILD_NUMBER` (pure, testable).
+pub(crate) fn oracle_display_cursor_sql(sql_id: &str, child_number: Option<i32>) -> String {
+    match child_number {
+        Some(child) if child >= 0 => format!(
+            "SELECT * FROM TABLE(DBMS_XPLAN.DISPLAY_CURSOR('{}', {}, 'TYPICAL'))",
+            sql_id, child
+        ),
+        _ => format!(
+            "SELECT * FROM TABLE(DBMS_XPLAN.DISPLAY_CURSOR('{}', NULL, 'TYPICAL'))",
+            sql_id
+        ),
+    }
+}
+
+/// Detect `DBMS_XPLAN.DISPLAY_CURSOR` "soft errors": Oracle often returns
+/// 1–3 diagnostic rows instead of raising an `ORA-` error when the user lacks
+/// `SELECT` on `V$SQL_PLAN_STATISTICS_ALL`/`V$SQL_PLAN` or the cursor aged out.
+pub(crate) fn display_cursor_soft_error(rows: &[Vec<String>]) -> Option<String> {
+    if rows.is_empty() {
+        return Some("DBMS_XPLAN.DISPLAY_CURSOR returned no rows".into());
+    }
+    let lines: Vec<&str> = rows
+        .iter()
+        .filter_map(|r| r.first().map(|s| s.trim()))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return Some("DBMS_XPLAN.DISPLAY_CURSOR returned no output".into());
+    }
+    let joined = lines.join(" | ");
+    // Real cursor plans always include a Plan hash value or plan table header.
+    if joined.contains("Plan hash value:") || joined.contains("| Id") {
+        return None;
+    }
+    let lower = joined.to_ascii_lowercase();
+    if lower.contains("has no select privilege")
+        || lower.contains("cannot fetch plan")
+        || lower.contains("cannot be found")
+    {
+        return Some(joined);
+    }
+    None
+}
+
 impl DbConnection for OracleConnection {
     fn execute_query(&self, sql: &str, max_rows: usize) -> QueryRow {
         OracleConnection::execute_query(self, sql, max_rows)
@@ -2886,6 +3061,9 @@ impl DbConnection for OracleConnection {
     }
     fn explain_plan(&self, sql: &str, max_rows: usize) -> QueryRow {
         self.explain_plan_for(sql, max_rows)
+    }
+    fn explain_session(&self, info: &DbSessionInfo, max_rows: usize) -> QueryRow {
+        self.explain_session_cursor(info, max_rows)
     }
     fn list_schemas(&self) -> anyhow::Result<Vec<String>> {
         self.list_schemas()
@@ -2944,6 +3122,7 @@ pub struct DbSessionInfo {
     pub machine: String,
     pub program: String,
     pub sql_id: String,
+    pub sql_child_number: Option<i32>,
     pub logon_time: String,
 }
 
@@ -2978,6 +3157,38 @@ mod tests {
             stmt,
             "EXPLAIN PLAN SET STATEMENT_ID = 'FROG1_2' FOR select 1 from dual"
         );
+        assert_eq!(
+            oracle_display_cursor_sql("abc1234567890", Some(2)),
+            "SELECT * FROM TABLE(DBMS_XPLAN.DISPLAY_CURSOR('abc1234567890', 2, 'TYPICAL'))"
+        );
+        assert_eq!(
+            oracle_display_cursor_sql("abc1234567890", None),
+            "SELECT * FROM TABLE(DBMS_XPLAN.DISPLAY_CURSOR('abc1234567890', NULL, 'TYPICAL'))"
+        );
+        assert_eq!(
+            oracle_display_cursor_sql("abc1234567890", Some(-1)),
+            "SELECT * FROM TABLE(DBMS_XPLAN.DISPLAY_CURSOR('abc1234567890', NULL, 'TYPICAL'))"
+        );
+    }
+
+    #[test]
+    fn display_cursor_soft_error_detects_missing_plan_or_privs() {
+        assert!(display_cursor_soft_error(&[]).is_some());
+        let no_priv = vec![vec![
+            "User has no SELECT privilege on V$SQL_PLAN_STATISTICS_ALL".into(),
+        ]];
+        assert!(display_cursor_soft_error(&no_priv).is_some());
+        let not_found = vec![
+            vec!["SQL_ID  abc123, child number 0".into()],
+            vec!["NOTE: cannot fetch plan for SQL_ID: abc123, CHILD_NUMBER: 0".into()],
+        ];
+        assert!(display_cursor_soft_error(&not_found).is_some());
+        let real_plan = vec![
+            vec!["SQL_ID  abc123, child number 0".into()],
+            vec!["Plan hash value: 123456789".into()],
+            vec!["| Id  | Operation         | Name |".into()],
+        ];
+        assert!(display_cursor_soft_error(&real_plan).is_none());
     }
 
     #[test]

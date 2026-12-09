@@ -2114,6 +2114,7 @@ impl DbConnection for PgConnection {
                 machine: client_addr,
                 program: app,
                 sql_id: short_query,
+                sql_child_number: None,
                 logon_time: started,
             });
         }

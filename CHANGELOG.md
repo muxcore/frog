@@ -2,6 +2,26 @@
 
 All notable changes to frog are documented here.
 
+## [0.17.1] - 2026-12-09
+
+### Fixed
+- F2 session Explain on Oracle now reads the actual cached execution plan
+  via `DBMS_XPLAN.DISPLAY_CURSOR(sql_id, sql_child_number)` (TOAD-style)
+  instead of re-parsing with `EXPLAIN PLAN FOR`. This works across schemas,
+  privilege levels, long SQL (>2 KB display truncation) and bind types
+  where re-parsing fails. Falls back to `EXPLAIN PLAN FOR` on the full,
+  untruncated `V$SQL.SQL_FULLTEXT` when the cursor aged out or
+  `DISPLAY_CURSOR` is unavailable, with a combined error naming both
+  reasons (e.g. missing `SELECT` on `V$SQL_PLAN` vs. failed fallback).
+- `v$session` list now also fetches `SQL_CHILD_NUMBER` (`DbSessionInfo`
+  carries it; Postgres sets `None`) so the exact child cursor is explained;
+  a missing/invalidated child retries with any cached child before the
+  `EXPLAIN PLAN` fallback.
+- `DBMS_XPLAN.DISPLAY_CURSOR` "soft errors" (1–3 diagnostic rows instead of
+  an `ORA-` error when the plan aged out or the user lacks `V$SQL_PLAN`
+  privileges) are detected so the fallback runs instead of showing a
+  bogus one-line plan.
+
 ## [0.17.0] - 2026-12-06
 
 ### Security

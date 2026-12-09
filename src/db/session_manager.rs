@@ -4305,22 +4305,7 @@ impl SessionManager {
         let tx = self.f2plan_tx.clone();
         thread::spawn(move || {
             let _guard = exec_lock.lock().unwrap_or_else(|e| e.into_inner());
-            // Full (uncapped) text: EXPLAIN must see the whole statement.
-            let result = match conn.session_sql(&info) {
-                Ok(full) if !full.trim().is_empty() => conn.explain_plan(&full, max_rows),
-                Ok(_) => crate::db::connection::QueryRow::error(
-                    "Nothing to explain.".into(),
-                    0,
-                    0,
-                    max_rows,
-                ),
-                Err(e) => crate::db::connection::QueryRow::error(
-                    e.to_string(),
-                    0,
-                    0,
-                    max_rows,
-                ),
-            };
+            let result = conn.explain_session(&info, max_rows);
             let _ = tx.send(F2PlanMsg { sid, req, result });
         });
     }
@@ -6959,6 +6944,7 @@ mod tests {
             machine: "host".into(),
             program: "prog".into(),
             sql_id: String::new(),
+            sql_child_number: None,
             logon_time: format!("2024-01-01 00:00:{:02}", sid.rem_euclid(60)),
         }
     }
