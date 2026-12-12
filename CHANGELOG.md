@@ -2,6 +2,36 @@
 
 All notable changes to frog are documented here.
 
+## [0.17.2] - 2026-12-12
+
+### Added
+- `--no-mouse` / `FROG_NO_MOUSE` / `defaults.mouse_capture: false` in
+  `config.yml`: start with mouse capture OFF for terminal-native
+  drag-select copy and right-click paste over SSH/proxies (toggle anytime
+  with `Alt+M`).
+- Right-click paste in the SQL editor (PuTTY/mintty muscle memory): reads
+  the OS clipboard (or frog's copy buffer) when available.
+
+### Fixed
+- Mouse OFF now auto-hides the sidebar (gutter was already hidden) so a
+  multi-line native drag-select never sweeps across sidebar text; focus
+  moves out of the sidebar and the editor goes full-width. Status bar
+  reads `Mouse:OFF (Alt+M on, native copy)`.
+- OSC52 passthrough distinguishes `tmux` (`TMUX`) from GNU `screen`
+  (`STY`): screen gets plain DCS wrapping instead of the `tmux;` prefix,
+  so copy over screen/proxies lands on the local clipboard.
+- Oracle F2 Explain on non-explainable statements (`BEGIN`/`DECLARE`
+  PL/SQL blocks, `CALL`, `ALTER`/`DROP`/`TRUNCATE`/`GRANT`/`REVOKE`/
+  `COMMIT`/`ROLLBACK` and other DDL/session-control) now shows a clear
+  `No execution plan available: session … is running a …` notice instead
+  of failing with `ORA-00905: missing keyword` on `EXPLAIN PLAN FOR`.
+- `DBMS_XPLAN.DISPLAY_CURSOR` soft-error detection no longer echoes the
+  session SQL text — only the diagnostic line(s) (`has no select
+  privilege`, `cannot fetch plan`, `cannot be found`, `no longer in
+  cursor cache`).
+- Borderless (Mouse:OFF) editor no longer draws a horizontal scrollbar;
+  F4/F2 plan-pane errors wrap instead of clipping.
+
 ## [0.17.1] - 2026-12-09
 
 ### Fixed

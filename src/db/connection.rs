@@ -2400,7 +2400,28 @@ impl OracleConnection {
 
         // 3. Fallback: EXPLAIN PLAN FOR on the full, untruncated SQL_FULLTEXT.
         let fallback = match self.session_sql_full_text(info) {
-            Ok(full) if !full.trim().is_empty() => self.explain_plan_for(&full, max_rows),
+            Ok(full) if !full.trim().is_empty() => {
+                if let Some(kind) = oracle_non_explainable_kind(&full) {
+                    let rows = vec![
+                        vec![format!(
+                            "No execution plan available: session {}/{} is running a {} (SQL_ID {}).",
+                            info.sid, info.serial, kind, id
+                        )],
+                        vec![
+                            "Oracle only generates execution plans for SQL statements (SELECT, INSERT, UPDATE, DELETE, MERGE, CTAS)."
+                                .into(),
+                        ],
+                    ];
+                    let bytes: usize = rows.iter().map(|r| r[0].len()).sum();
+                    return QueryRow::from_query(
+                        (vec!["PLAN_TABLE_OUTPUT".into()], rows, false, 2, bytes),
+                        elapsed(),
+                        0,
+                        max_rows,
+                    );
+                }
+                self.explain_plan_for(&full, max_rows)
+            }
             Ok(_) => QueryRow::error("Nothing to explain.".into(), elapsed(), 0, max_rows),
             Err(e) => QueryRow::error(e.to_string(), elapsed(), 0, max_rows),
         };
@@ -3029,9 +3050,43 @@ pub(crate) fn display_cursor_soft_error(rows: &[Vec<String>]) -> Option<String> 
         || lower.contains("cannot fetch plan")
         || lower.contains("cannot be found")
     {
-        return Some(joined);
+        // Keep only the diagnostic line(s) instead of echoing the SQL text.
+        let diag: Vec<&str> = lines
+            .into_iter()
+            .filter(|l| {
+                let ll = l.to_ascii_lowercase();
+                ll.contains("has no select privilege")
+                    || ll.contains("cannot fetch plan")
+                    || ll.contains("cannot be found")
+                    || ll.contains("no longer in cursor cache")
+            })
+            .collect();
+        return Some(if diag.is_empty() {
+            joined
+        } else {
+            diag.join(" ")
+        });
     }
     None
+}
+
+/// Classify Oracle statements that never have an execution plan (PL/SQL blocks,
+/// `CALL`, and non-CTAS DDL/session control) so F2 can show a clear notice
+/// instead of failing with `ORA-00905: missing keyword` on `EXPLAIN PLAN FOR`.
+pub(crate) fn oracle_non_explainable_kind(sql: &str) -> Option<&'static str> {
+    let head = strip_leading_comments(sql);
+    let first_word: String = head
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    match first_word.to_ascii_uppercase().as_str() {
+        "BEGIN" | "DECLARE" => Some("PL/SQL block"),
+        "CALL" => Some("CALL statement"),
+        "ALTER" | "DROP" | "TRUNCATE" | "GRANT" | "REVOKE" | "COMMIT" | "ROLLBACK"
+        | "SAVEPOINT" | "SET" | "LOCK" | "COMMENT" | "AUDIT" | "NOAUDIT" | "ANALYZE"
+        | "PURGE" | "FLASHBACK" => Some("DDL / session control statement"),
+        _ => None,
+    }
 }
 
 impl DbConnection for OracleConnection {
@@ -3180,15 +3235,39 @@ mod tests {
         assert!(display_cursor_soft_error(&no_priv).is_some());
         let not_found = vec![
             vec!["SQL_ID  abc123, child number 0".into()],
+            vec!["BEGIN dbms_lock.sleep(60); END;".into()],
             vec!["NOTE: cannot fetch plan for SQL_ID: abc123, CHILD_NUMBER: 0".into()],
         ];
-        assert!(display_cursor_soft_error(&not_found).is_some());
+        let msg = display_cursor_soft_error(&not_found).expect("soft error");
+        assert!(msg.contains("cannot fetch plan"));
+        assert!(!msg.contains("dbms_lock.sleep"));
         let real_plan = vec![
             vec!["SQL_ID  abc123, child number 0".into()],
             vec!["Plan hash value: 123456789".into()],
             vec!["| Id  | Operation         | Name |".into()],
         ];
         assert!(display_cursor_soft_error(&real_plan).is_none());
+    }
+
+    #[test]
+    fn oracle_non_explainable_kind_classifies_plsql_and_ddl() {
+        assert_eq!(
+            oracle_non_explainable_kind("BEGIN dbms_lock.sleep(60); END;"),
+            Some("PL/SQL block")
+        );
+        assert_eq!(
+            oracle_non_explainable_kind("/* c */\n-- note\nDECLARE x NUMBER; BEGIN NULL; END;"),
+            Some("PL/SQL block")
+        );
+        assert_eq!(
+            oracle_non_explainable_kind("ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY-MM-DD'"),
+            Some("DDL / session control statement")
+        );
+        assert_eq!(oracle_non_explainable_kind("SELECT 1 FROM dual"), None);
+        assert_eq!(
+            oracle_non_explainable_kind("CREATE TABLE t AS SELECT 1 AS x FROM dual"),
+            None
+        );
     }
 
     #[test]

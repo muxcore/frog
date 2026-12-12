@@ -52,6 +52,7 @@ descriptor belongs to its backend (switching backend drops its host/port).\n\
     -c/--connection NAME (FROG_CONNECTION): saved entry from config.yml connections[]\n\
     FROG_SESSION_REFRESH_SECS=60 (F2 auto-refresh, seconds; 0 = manual only)\n\
     FROG_CLIPBOARD_CMD='clip.exe' (custom copy helper; auto-detected on WSL/Windows)\n\
+    FROG_NO_MOUSE=true (--no-mouse; native terminal drag-copy & right-click paste)\n\
     FROG_MAX_VALUE_BYTES=2000 (per-value display/wire cap; […truncated N bytes] past it)\n\
     FROG_SSLMODE=disable saves the TLS handshake bytes on trusted LANs (default)\n\
 \n\
@@ -98,6 +99,11 @@ pub struct CliArgs {
     /// 0 disables auto-refresh (manual refresh with R).
     #[arg(long = "session-refresh-secs", env = "FROG_SESSION_REFRESH_SECS")]
     pub session_refresh_secs: Option<u64>,
+
+    /// Start with mouse capture OFF (terminal-native drag-select copy and
+    /// right-click paste, like PuTTY; toggle anytime with Alt+M).
+    #[arg(long = "no-mouse", env = "FROG_NO_MOUSE")]
+    pub no_mouse: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -167,6 +173,10 @@ pub struct DefaultsConfig {
     /// Custom clipboard copy helper (reads text on stdin), e.g. `clip.exe`.
     #[serde(default)]
     pub clipboard_command: Option<String>,
+    /// Start with mouse capture enabled (default true). Set false for
+    /// terminal-native drag-select copy and right-click paste over SSH/proxies.
+    #[serde(default)]
+    pub mouse_capture: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -178,6 +188,7 @@ pub struct Config {
     pub max_history: usize,
     pub session_refresh_secs: u64,
     pub clipboard_command: Option<String>,
+    pub mouse_capture: bool,
     pub saved_connections: Vec<ConnectionEntry>,
 }
 
@@ -284,6 +295,11 @@ impl Config {
             false
         } else {
             defaults_cfg.and_then(|d| d.autocommit).unwrap_or(true)
+        };
+        let mouse_capture = if args.no_mouse || dotenv_flag(&dotenv_map, "FROG_NO_MOUSE") {
+            false
+        } else {
+            defaults_cfg.and_then(|d| d.mouse_capture).unwrap_or(true)
         };
         let configured_conns = config_file
             .as_ref()
@@ -415,6 +431,7 @@ impl Config {
             max_history,
             session_refresh_secs,
             clipboard_command,
+            mouse_capture,
             saved_connections,
         }
     }
@@ -1538,5 +1555,17 @@ mod tests {
         let dbg_params = format!("{:?}", params);
         assert!(!dbg_params.contains("super_secret_pw"));
         assert!(dbg_params.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn no_mouse_flag_and_config_default_parse() {
+        let parsed = CliArgs::try_parse_from(["frog", "--no-mouse"]).expect("parse --no-mouse");
+        assert!(parsed.no_mouse);
+        let default_args = CliArgs::try_parse_from(["frog"]).expect("parse default");
+        assert!(!default_args.no_mouse);
+
+        let cfg: ConfigFile = serde_yaml::from_str("defaults:\n  mouse_capture: false\n")
+            .expect("parse yaml");
+        assert_eq!(cfg.defaults.and_then(|d| d.mouse_capture), Some(false));
     }
 }

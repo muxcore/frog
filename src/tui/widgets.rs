@@ -542,7 +542,7 @@ pub fn render_status_bar(
         Span::raw("")
     } else {
         Span::styled(
-            " | Mouse:OFF (Alt+M on, gutter hidden)",
+            " | Mouse:OFF (Alt+M on, native copy)",
             Style::default().fg(Color::Magenta),
         )
     };
@@ -814,7 +814,7 @@ pub fn render_editor(
         let paragraph = Paragraph::new(lines).block(block);
         f.render_widget(paragraph, area);
     }
-    if show_hbar && area.height >= 3 {
+    if show_hbar && !borderless && area.height >= 3 {
         let max_h = max_w.saturating_sub(vis_width.max(1)).max(1);
         let mut hstate = ScrollbarState::new(max_h).position(hscroll.min(max_h));
         f.render_stateful_widget(
@@ -2633,6 +2633,7 @@ fn render_plan_pane(session: &Session, focused: bool, maximized: bool, f: &mut F
             qr.error_msg.as_deref().unwrap_or("Unknown error")
         ))
         .style(Style::default().fg(Color::Red))
+        .wrap(Wrap { trim: false })
         .block(block());
         f.render_widget(p, area);
         return;

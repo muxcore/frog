@@ -167,19 +167,27 @@ fn text_from_key_burst(events: &[Event]) -> Option<String> {
     }
 }
 
-/// Build the raw OSC52 (or tmux-wrapped) escape sequence for `text`.
+/// Terminal multiplexer wrapping for OSC52 passthrough.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Osc52Multiplexer {
+    None,
+    Tmux,
+    Screen,
+}
+
+/// Build the raw OSC52 (or tmux/screen-wrapped) escape sequence for `text`.
 /// Pure (no I/O) so it can be unit-tested. Returns None for empty/oversize.
-fn build_osc52_sequence(text: &str, in_tmux: bool) -> Option<String> {
+fn build_osc52_sequence(text: &str, mux: Osc52Multiplexer) -> Option<String> {
     if text.is_empty() || text.len() > MAX_OSC52_BYTES {
         return None;
     }
     let encoded =
         base64::Engine::encode(&base64::engine::general_purpose::STANDARD, text.as_bytes());
     let osc52 = format!("\x1b]52;c;{}\x07", encoded);
-    if in_tmux {
-        Some(format!("\x1bPtmux;\x1b{}\x1b\\", osc52))
-    } else {
-        Some(osc52)
+    match mux {
+        Osc52Multiplexer::None => Some(osc52),
+        Osc52Multiplexer::Tmux => Some(format!("\x1bPtmux;\x1b{}\x1b\\", osc52)),
+        Osc52Multiplexer::Screen => Some(format!("\x1bP{}\x1b\\", osc52)),
     }
 }
 
@@ -195,8 +203,14 @@ fn build_osc52_sequence(text: &str, in_tmux: bool) -> Option<String> {
 /// does *not* guarantee the terminal honored them).
 fn write_osc52(text: &str) -> bool {
     use std::io::Write;
-    let in_tmux = std::env::var_os("TMUX").is_some() || std::env::var_os("STY").is_some();
-    let Some(sequence) = build_osc52_sequence(text, in_tmux) else {
+    let mux = if std::env::var_os("TMUX").is_some() {
+        Osc52Multiplexer::Tmux
+    } else if std::env::var_os("STY").is_some() {
+        Osc52Multiplexer::Screen
+    } else {
+        Osc52Multiplexer::None
+    };
+    let Some(sequence) = build_osc52_sequence(text, mux) else {
         return false;
     };
     // Prefer /dev/tty (direct handle to the controlling terminal, bypasses
@@ -656,6 +670,7 @@ fn copy_target_for(
 
 impl App {
     pub fn new(config: Config, session_manager: SessionManager) -> anyhow::Result<Self> {
+        let initial_mouse_capture = config.mouse_capture;
         Ok(Self {
             config,
             session_manager,
@@ -712,7 +727,7 @@ impl App {
             copy_buffer: String::new(),
             clipboard: arboard::Clipboard::new().ok(),
             results_layout: ResultsLayout::default(),
-            mouse_capture: true,
+            mouse_capture: initial_mouse_capture,
             keyboard_enhanced: false,
             search: None,
             last_search_query: String::new(),
@@ -745,10 +760,12 @@ impl App {
         let _ = execute!(
             stdout,
             EnterAlternateScreen,
-            crossterm::event::EnableMouseCapture,
             crossterm::event::EnableBracketedPaste,
             crossterm::cursor::Show
         );
+        if self.mouse_capture {
+            let _ = execute!(stdout, crossterm::event::EnableMouseCapture);
+        }
         if self.keyboard_enhanced {
             let _ = execute!(
                 stdout,
@@ -961,6 +978,13 @@ impl App {
         }
     }
 
+    /// Whether the right sidebar is hidden. Auto-hides while mouse capture is
+    /// OFF so terminal-native multi-line drag-selection never sweeps across
+    /// sidebar text.
+    fn sidebar_hidden(&self) -> bool {
+        self.hide_sidebar || !self.mouse_capture
+    }
+
     /// Toggle mouse capture (tmux-style). While OFF the terminal handles text
     /// selection/copy natively; bracketed paste still reaches frog.
     /// Bound to both Ctrl+M (needs Kitty CSI-u) and Alt+M (plain ESC m,
@@ -968,6 +992,9 @@ impl App {
     fn toggle_mouse_capture(&mut self) {
         use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
         self.mouse_capture = !self.mouse_capture;
+        if !self.mouse_capture && self.active_window == ActiveWindow::Sidebar {
+            self.active_window = ActiveWindow::Editor;
+        }
         // Frog-side drag-selections can't survive the mode switch (no more
         // drag events in one mode, double highlight in the other).
         self.selecting_editor = false;
@@ -986,7 +1013,7 @@ impl App {
         let msg = if self.mouse_capture {
             "Mouse capture ON (Alt+M for native copy)"
         } else {
-            "Mouse OFF — borderless editor, drag to select clean SQL; Ctrl+V / Shift+Ins pastes, Alt+M restores"
+            "Mouse OFF — sidebar & gutter hidden for clean native drag-copy; Right-click/Shift+Ins pastes, Alt+M restores"
         };
         self.session_manager.active_session_mut().set_status(msg);
     }
@@ -1043,9 +1070,9 @@ impl App {
         // over SSH (and whenever no OS clipboard succeeded locally).
         if outcome.osc52 && (ssh || !outcome.os) {
             let hint = if ssh {
-                "if paste is empty, Shift+drag to copy natively (mintty: AllowSetSelection)"
+                "if paste is empty, Alt+M (Mouse:OFF) or Shift+drag to copy natively (mintty: AllowSetSelection=true)"
             } else {
-                "if paste is empty, Shift+drag or enable OSC52 (mintty: AllowSetSelection; tmux: set-clipboard on)"
+                "if paste is empty, Alt+M (Mouse:OFF), Shift+drag, or enable OSC52 (mintty: AllowSetSelection; tmux: set-clipboard on)"
             };
             return format!("Copied {} ({} chars) via OSC52 — {}", what, chars, hint);
         }
@@ -2417,7 +2444,7 @@ impl App {
                     .contains(Position::new(mouse.column, mouse.row));
 
                 let splitter_x = self.sidebar_area.x;
-                if !self.hide_sidebar && (mouse.column).abs_diff(splitter_x) <= 1 && mouse.row > 2 {
+                if !self.sidebar_hidden() && (mouse.column).abs_diff(splitter_x) <= 1 && mouse.row > 2 {
                     self.is_resizing = true;
                 } else if self.maximized_box.is_none()
                     && self.editor_area.height > 0
@@ -2463,6 +2490,24 @@ impl App {
                     }
                 } else if in_sidebar {
                     self.active_window = ActiveWindow::Sidebar;
+                }
+            }
+            MouseEventKind::Down(crossterm::event::MouseButton::Right) => {
+                // PuTTY/mintty muscle memory: right-click pastes. With mouse
+                // capture ON, read the OS clipboard (or frog's copy buffer)
+                // when available, otherwise tell the user how to paste natively.
+                if self
+                    .editor_area
+                    .contains(Position::new(mouse.column, mouse.row))
+                {
+                    self.click_editor(mouse.column, mouse.row);
+                    if let Some(text) = Self::read_primary_selection(self.clipboard.as_mut()) {
+                        self.paste_text(&text);
+                    } else {
+                        self.session_manager.active_session_mut().set_status(
+                            "Right-click paste unavailable over SSH — use Shift+Right-Click, Shift+Ins, or Alt+M (Mouse:OFF)",
+                        );
+                    }
                 }
             }
             MouseEventKind::Down(crossterm::event::MouseButton::Middle) => {
@@ -3270,7 +3315,7 @@ impl App {
                 self.active_window = match self.active_window {
                     ActiveWindow::Editor => ActiveWindow::Results,
                     ActiveWindow::Results => {
-                        if self.hide_sidebar {
+                        if self.sidebar_hidden() {
                             ActiveWindow::Editor
                         } else {
                             ActiveWindow::Sidebar
@@ -5726,7 +5771,7 @@ impl App {
                             self.sidebar_split_pct,
                         );
                         let left_pct = 100 - sidebar_pct;
-                        let (left, right) = if self.hide_sidebar {
+                        let (left, right) = if self.sidebar_hidden() {
                             (chunks[1], Rect::default())
                         } else {
                             let h_split = Layout::default()
@@ -5859,7 +5904,7 @@ impl App {
                             f,
                             self.results_area,
                         ));
-                        if !self.hide_sidebar {
+                        if !self.sidebar_hidden() {
                             render_right_panel(session, f, self.sidebar_area);
                         }
                     }
@@ -6240,21 +6285,23 @@ mod tests {
     }
 
     #[test]
-    fn osc52_sequence_encodes_and_wraps_tmux() {
+    fn osc52_sequence_encodes_and_wraps_tmux_and_screen() {
         // "hi" -> aGk=
-        let seq = build_osc52_sequence("hi", false).expect("seq");
+        let seq = build_osc52_sequence("hi", Osc52Multiplexer::None).expect("seq");
         assert_eq!(seq, "\x1b]52;c;aGk=\x07");
-        let tmux = build_osc52_sequence("hi", true).expect("tmux seq");
+        let tmux = build_osc52_sequence("hi", Osc52Multiplexer::Tmux).expect("tmux seq");
         assert!(tmux.starts_with("\x1bPtmux;\x1b"), "tmux wrap: {:?}", tmux);
         assert!(tmux.ends_with("\x1b\\"), "tmux wrap: {:?}", tmux);
         assert!(tmux.contains("aGk="), "tmux wrap: {:?}", tmux);
+        let screen = build_osc52_sequence("hi", Osc52Multiplexer::Screen).expect("screen seq");
+        assert_eq!(screen, "\x1bP\x1b]52;c;aGk=\x07\x1b\\");
     }
 
     #[test]
     fn osc52_rejects_empty_and_oversize() {
-        assert!(build_osc52_sequence("", false).is_none());
+        assert!(build_osc52_sequence("", Osc52Multiplexer::None).is_none());
         let big = "x".repeat(MAX_OSC52_BYTES + 1);
-        assert!(build_osc52_sequence(&big, false).is_none());
+        assert!(build_osc52_sequence(&big, Osc52Multiplexer::None).is_none());
     }
 
     #[test]
@@ -6325,6 +6372,7 @@ mod tests {
             max_history: 1000,
             session_refresh_secs: 60,
             clipboard_command: None,
+            mouse_capture: true,
             saved_connections: Vec::new(),
         };
         App::new(config, SessionManager::new()).expect("app")
@@ -7268,5 +7316,31 @@ mod tests {
         app.paste_text("DROP TABLE emp;");
         assert_eq!(app.session_manager.active_session().editor.text(), "SELECT 1");
         assert!(!app.session_manager.active_session().editor.dirty);
+    }
+
+    #[test]
+    fn mouse_off_auto_hides_sidebar_and_keeps_editor_full_width() {
+        use ratatui::backend::TestBackend;
+        let mut app = test_app();
+        app.show_startup_help = false;
+        assert!(app.mouse_capture);
+        assert!(!app.sidebar_hidden());
+
+        app.active_window = ActiveWindow::Sidebar;
+        app.toggle_mouse_capture();
+        assert!(!app.mouse_capture);
+        assert!(app.sidebar_hidden());
+        // Focus moves out of the auto-hidden sidebar.
+        assert_eq!(app.active_window, ActiveWindow::Editor);
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|f| app.ui(f)).unwrap();
+        assert_eq!(app.sidebar_area.width, 0);
+        assert_eq!(app.editor_area.width, 100);
+
+        // Toggling mouse capture back ON restores the user's sidebar preference.
+        app.toggle_mouse_capture();
+        assert!(app.mouse_capture);
+        assert!(!app.sidebar_hidden());
     }
 }
