@@ -27,6 +27,7 @@ const ENV_KEYS: &[&str] = &[
     "PGSSLMODE",
     "FROG_SSLMODE",
     "FROG_MAX_VALUE_BYTES",
+    "FROG_COLOR",
     "DATABASE_URL",
 ];
 

@@ -2,6 +2,41 @@
 
 All notable changes to frog are documented here.
 
+## [0.18.0] - 2026-12-14
+
+### Added
+- Toad-style environment coloring (`FROG_COLOR` in `.env` or environment,
+  `--color` CLI flag, per-connection/UI `color:` in `config.yml`, and
+  `:color <name|none>` at runtime): draws a colored outer border around the
+  app (top/bottom only in `Mouse:OFF` mode so native drag-select stays
+  clean), plus matching tab bar and status bar mode badge accents. Supports
+  named colors (`red`, `green`, `blue`, `yellow`, `cyan`, `magenta`/`purple`,
+  `orange`, `white`, `gray`, `light-*`/`bright-*`), `#RRGGBB` hex, and
+  `none`/`off`.
+- Lightweight `mg`-style dired directory browser inside the SQL editor pane
+  (`Ctrl+X d` / `Ctrl+X Ctrl+D`, `:dired [path]`, or opening a directory via
+  `Ctrl+X Ctrl+F` / `:e <dir>`): browse with `n`/`p`/`j`/`k`/`↑`/`↓`/`PgUp`/
+  `PgDn`/`Home`/`End`, open files or descend into directories with `Enter`/
+  `f`/`e`/`o` (or mouse double-click), go to parent with `^`/`Backspace`,
+  refresh with `g`/`r`, toggle hidden dotfiles with `.`, and close with
+  `q`/`Esc`/`Ctrl+G`.
+- Emacs/`mg`-style `Ctrl+X k` (`kill-buffer`): closes dired when active, or
+  closes the open file and resets the SQL editor buffer. When the buffer has
+  unsaved changes, prompts `Save '<name>' before killing buffer? [y]es · [n]o
+  · [c]ancel` (`y` saves and kills, `n` discards and kills, `c`/`Esc`/`Ctrl+G`
+  cancels).
+- Emacs/`mg`-style minibuffer file prompts (`Find file: <dir>/` for
+  `Ctrl+X Ctrl+F` and `Write file: <dir>/` for `Ctrl+X Ctrl+S` on untitled /
+  `Ctrl+X Ctrl+W`) without `: e ` / `: w ` command prefixes. Pressing `Enter`
+  on a directory (or immediately on `Ctrl+X Ctrl+F`) opens dired in that
+  directory.
+
+### Changed
+- File open (`Ctrl+X Ctrl+F` / `:e`), file save (`Ctrl+X Ctrl+S` /
+  `Ctrl+X Ctrl+W` / `:w`), and dired (`Ctrl+X d`) now share a per-session
+  synced working directory (`file_dir`) instead of resolving relative save
+  paths against frog's startup directory.
+
 ## [0.17.2] - 2026-12-12
 
 ### Added

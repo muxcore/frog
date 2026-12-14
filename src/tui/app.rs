@@ -3,6 +3,7 @@ use crate::db::connection::QueryRow;
 use crate::db::session_manager::{
     EditorSelection, SessionManager, SessionMode, TableSelection,
 };
+use crate::tui::dired::{render_dired, DiredState};
 use crate::tui::perf_view::{render_object_ddl, render_performance, PerfLayout, PerfPane};
 use crate::tui::search::{
     find_editor_matches, find_line_matches, find_list_matches, find_table_matches,
@@ -498,6 +499,8 @@ pub struct App {
     session_resizing: Option<SessionResize>,
     /// Last explorer tree click (visible row, time) for double-click detect.
     last_explorer_click: Option<(usize, Instant)>,
+    /// Last dired row click (entry index, time) for double-click open/enter.
+    last_dired_click: Option<(usize, Instant)>,
     /// F6 Performance dashboard: focused pane (`Queries`, `Results`, `Sql`).
     perf_focus: PerfPane,
     /// F6 Performance dashboard: whether the focused pane is maximized (`F11`).
@@ -535,6 +538,15 @@ pub struct App {
     /// active buffer is dirty: first attempt arms `(session_id, time)`,
     /// second within 5s discards. Prevents one keystroke losing file work.
     pending_discard: Option<(usize, Instant)>,
+    /// Emacs/mg-style `Ctrl+X k` prompt asking whether to save a modified
+    /// buffer before killing it (`y` save & kill, `n` discard & kill, `c`/Esc cancel).
+    pending_kill_confirm: bool,
+    /// Set when the user answers `y` to `Ctrl+X k` on an untitled modified buffer
+    /// so completing the `Write file:` prompt also kills the buffer.
+    kill_after_save: bool,
+    /// Emacs/mg-style minibuffer file prompt (`Find file: ` / `Write file: `),
+    /// replacing `: e ` / `: w ` for `Ctrl+X Ctrl+F`, `Ctrl+X Ctrl+S`, `Ctrl+X Ctrl+W`.
+    file_prompt: Option<FilePrompt>,
     /// Frog's own copy buffer: every in-app copy lands here too, so paste
     /// works even when the OS clipboard is unreachable. Typical over SSH:
     /// the copy rides OSC52 to the *local* terminal, but arboard can only
@@ -627,6 +639,28 @@ enum SessionResize {
     Sql,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FilePromptKind {
+    FindFile,
+    WriteFile,
+}
+
+impl FilePromptKind {
+    fn label(self) -> &'static str {
+        match self {
+            FilePromptKind::FindFile => "Find file: ",
+            FilePromptKind::WriteFile => "Write file: ",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct FilePrompt {
+    kind: FilePromptKind,
+    input: String,
+    error: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MaximizedBox {
     Editor,
@@ -669,8 +703,13 @@ fn copy_target_for(
 }
 
 impl App {
-    pub fn new(config: Config, session_manager: SessionManager) -> anyhow::Result<Self> {
+    pub fn new(config: Config, mut session_manager: SessionManager) -> anyhow::Result<Self> {
         let initial_mouse_capture = config.mouse_capture;
+        if let Some(color) = config.env_color {
+            if session_manager.active_session().env_color.is_none() {
+                session_manager.active_session_mut().env_color = Some(color);
+            }
+        }
         Ok(Self {
             config,
             session_manager,
@@ -706,6 +745,7 @@ impl App {
             session_plan_area: Rect::default(),
             session_resizing: None,
             last_explorer_click: None,
+            last_dired_click: None,
             perf_focus: PerfPane::Queries,
             perf_maximized: false,
             perf_split_pct: 32,
@@ -724,6 +764,9 @@ impl App {
             pending_ctrl_x: false,
             pending_quit: None,
             pending_discard: None,
+            pending_kill_confirm: false,
+            kill_after_save: false,
+            file_prompt: None,
             copy_buffer: String::new(),
             clipboard: arboard::Clipboard::new().ok(),
             results_layout: ResultsLayout::default(),
@@ -906,8 +949,11 @@ impl App {
     /// editor or connection dialog). Other fullscreen views and confirmation
     /// prompts are not text-input targets.
     fn paste_target_is_text(&self) -> bool {
-        if self.show_startup_help {
+        if self.show_startup_help || self.pending_kill_confirm {
             return false;
+        }
+        if self.file_prompt.is_some() {
+            return true;
         }
         if self.command_mode {
             return self.command_confirm.is_none();
@@ -930,6 +976,20 @@ impl App {
         // Normalize once so `\r\n` becomes a single newline (not two) and a
         // lone `\r` still breaks the line instead of joining two lines.
         let normalized = normalize_paste(text);
+        if self.pending_kill_confirm {
+            return;
+        }
+        if let Some(ref mut fp) = self.file_prompt {
+            fp.error = None;
+            fp.input.extend(
+                normalized
+                    .chars()
+                    .map(|c| if c == '\n' { ' ' } else { c })
+                    .filter(|c| !c.is_control()),
+            );
+            return;
+        }
+
         if self.command_mode {
             self.command_input.extend(
                 normalized
@@ -2456,18 +2516,55 @@ impl App {
                     // Horizontal splitter between the SQL editor and results.
                     self.resizing_editor = true;
                 } else if in_editor {
-                    self.click_editor(mouse.column, mouse.row);
-                    // Start a drag-selection: a plain click just places the
-                    // cursor (empty selection, cleared on release).
-                    let s = self.session_manager.active_session_mut();
-                    let (r, c) = (s.editor.cursor_row, s.editor.cursor_col);
-                    s.editor_selection = Some(EditorSelection {
-                        anchor_row: r,
-                        anchor_col: c,
-                        cursor_row: r,
-                        cursor_col: c,
-                    });
-                    self.selecting_editor = true;
+                    if self.session_manager.active_session().dired.is_some() {
+                        self.active_window = ActiveWindow::Editor;
+                        let frame: u16 = if self.mouse_capture { 1 } else { 0 };
+                        let rel_row = mouse
+                            .row
+                            .saturating_sub(self.editor_area.y.saturating_add(frame))
+                            as usize;
+                        let clicked_idx = {
+                            let dired = self
+                                .session_manager
+                                .active_session_mut()
+                                .dired
+                                .as_mut()
+                                .unwrap();
+                            let idx = dired.scroll_offset + rel_row;
+                            if idx < dired.entries.len() {
+                                dired.cursor = idx;
+                                Some(idx)
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(idx) = clicked_idx {
+                            let now = Instant::now();
+                            let is_double = matches!(
+                                self.last_dired_click,
+                                Some((prev, t)) if prev == idx && now.duration_since(t).as_millis() < 450
+                            );
+                            if is_double {
+                                self.last_dired_click = None;
+                                self.open_dired_selected();
+                            } else {
+                                self.last_dired_click = Some((idx, now));
+                            }
+                        }
+                    } else {
+                        self.click_editor(mouse.column, mouse.row);
+                        // Start a drag-selection: a plain click just places the
+                        // cursor (empty selection, cleared on release).
+                        let s = self.session_manager.active_session_mut();
+                        let (r, c) = (s.editor.cursor_row, s.editor.cursor_col);
+                        s.editor_selection = Some(EditorSelection {
+                            anchor_row: r,
+                            anchor_col: c,
+                            cursor_row: r,
+                            cursor_col: c,
+                        });
+                        self.selecting_editor = true;
+                    }
                 } else if in_results {
                     self.active_window = ActiveWindow::Results;
                     // Start a drag-selection in any result format: header
@@ -2602,13 +2699,14 @@ impl App {
                     .editor_area
                     .contains(Position::new(mouse.column, mouse.row))
                 {
-                    // Mouse wheel over the SQL editor scrolls it vertically;
-                    // Shift+wheel scrolls long lines horizontally.
-                    if mouse.modifiers.contains(KeyModifiers::SHIFT) {
-                        let s = self.session_manager.active_session_mut();
+                    let s = self.session_manager.active_session_mut();
+                    if let Some(ref mut dired) = s.dired {
+                        dired.move_cursor(3);
+                    } else if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                        // Mouse wheel over the SQL editor scrolls it vertically;
+                        // Shift+wheel scrolls long lines horizontally.
                         s.editor.col_offset = s.editor.col_offset.saturating_add(4);
                     } else {
-                        let s = self.session_manager.active_session_mut();
                         s.editor.scroll_offset = s.editor.scroll_offset.saturating_add(3);
                     }
                 } else if self
@@ -2637,11 +2735,12 @@ impl App {
                     .editor_area
                     .contains(Position::new(mouse.column, mouse.row)) =>
             {
-                if mouse.modifiers.contains(KeyModifiers::SHIFT) {
-                    let s = self.session_manager.active_session_mut();
+                let s = self.session_manager.active_session_mut();
+                if let Some(ref mut dired) = s.dired {
+                    dired.move_cursor(-3);
+                } else if mouse.modifiers.contains(KeyModifiers::SHIFT) {
                     s.editor.col_offset = s.editor.col_offset.saturating_sub(4);
                 } else {
-                    let s = self.session_manager.active_session_mut();
                     s.editor.scroll_offset = s.editor.scroll_offset.saturating_sub(3);
                 }
             }
@@ -2932,6 +3031,16 @@ impl App {
             return;
         }
 
+        if self.pending_kill_confirm {
+            self.handle_kill_confirm_key(key);
+            return;
+        }
+
+        if self.file_prompt.is_some() {
+            self.handle_file_prompt_key(key);
+            return;
+        }
+
         if self.command_mode {
             self.handle_command_key(key);
             return;
@@ -2955,7 +3064,7 @@ impl App {
         {
             self.pending_ctrl_x = true;
             self.session_manager.active_session_mut().set_status(
-                "Ctrl+X … (Ctrl+F open · Ctrl+S save · Ctrl+W save-as · Ctrl+N new · Ctrl+G cancel)"
+                "Ctrl+X … (Ctrl+F open · d dired · k kill · Ctrl+S save · Ctrl+W save-as · Ctrl+N new · Ctrl+G cancel)"
                     .to_string(),
             );
             return;
@@ -2963,10 +3072,25 @@ impl App {
         if mode == SessionMode::Query && self.pending_ctrl_x {
             let handled = match (key.modifiers, key.code) {
                 (KeyModifiers::CONTROL, KeyCode::Char('f') | KeyCode::Char('F')) => {
-                    self.open_command_bar_with("e ");
+                    self.pending_ctrl_x = false;
+                    let prefill = self.dir_prompt_prefill();
+                    self.open_file_prompt(FilePromptKind::FindFile, prefill);
+                    true
+                }
+                (KeyModifiers::NONE, KeyCode::Char('d'))
+                | (KeyModifiers::CONTROL, KeyCode::Char('d') | KeyCode::Char('D')) => {
+                    self.pending_ctrl_x = false;
+                    self.open_dired(None);
+                    true
+                }
+                (KeyModifiers::NONE, KeyCode::Char('k') | KeyCode::Char('K'))
+                | (KeyModifiers::CONTROL, KeyCode::Char('k') | KeyCode::Char('K')) => {
+                    self.pending_ctrl_x = false;
+                    self.kill_buffer_requested();
                     true
                 }
                 (KeyModifiers::CONTROL, KeyCode::Char('s') | KeyCode::Char('S')) => {
+                    self.pending_ctrl_x = false;
                     if self
                         .session_manager
                         .active_session()
@@ -2974,24 +3098,26 @@ impl App {
                         .file_path
                         .is_none()
                     {
-                        self.open_command_bar_with("w ");
+                        let prefill = self.dir_prompt_prefill();
+                        self.open_file_prompt(FilePromptKind::WriteFile, prefill);
                     } else {
-                        self.pending_ctrl_x = false;
                         self.save_file_now(None);
                     }
                     true
                 }
                 (KeyModifiers::CONTROL, KeyCode::Char('w') | KeyCode::Char('W')) => {
+                    self.pending_ctrl_x = false;
                     let prefill = match self
                         .session_manager
                         .active_session()
                         .editor
-                        .file_display()
+                        .file_path
+                        .as_ref()
                     {
-                        Some(p) => format!("w {}", p),
-                        None => "w ".to_string(),
+                        Some(p) => p.display().to_string(),
+                        None => self.dir_prompt_prefill(),
                     };
-                    self.open_command_bar_with(&prefill);
+                    self.open_file_prompt(FilePromptKind::WriteFile, prefill);
                     true
                 }
                 (KeyModifiers::CONTROL, KeyCode::Char('n') | KeyCode::Char('N')) => {
@@ -3084,7 +3210,8 @@ impl App {
         // Completion popup: Ctrl+Space opens it; while open, navigation and
         // accept keys take precedence over editor movement / focus cycling.
         let popup_open = self.session_manager.active_session().completion.is_some();
-        if mode == SessionMode::Query && self.active_window == ActiveWindow::Editor {
+        let dired_open = self.session_manager.active_session().dired.is_some();
+        if mode == SessionMode::Query && self.active_window == ActiveWindow::Editor && !dired_open {
             if Self::is_completion_key(key) {
                 self.session_manager.open_completion();
                 return;
@@ -3412,6 +3539,14 @@ impl App {
             }
         }
 
+        if self.session_manager.active_session().mode == SessionMode::Query
+            && self.active_window == ActiveWindow::Editor
+            && self.session_manager.active_session().dired.is_some()
+        {
+            self.handle_dired_key(key);
+            return;
+        }
+
         let session = self.session_manager.active_session_mut();
 
         match session.mode {
@@ -3655,6 +3790,7 @@ impl App {
                 self.command_mode = false;
                 self.command_input.clear();
                 self.command_error = None;
+                self.kill_after_save = false;
             }
             KeyCode::Enter => {
                 let cmd = self.command_input.trim().to_string();
@@ -3748,20 +3884,130 @@ impl App {
         self.should_quit = true;
     }
 
-    /// Open the command bar prefilled for a file operation (`e `, `w `,
-    /// `save `). Reuses the existing single-line UI — no new popup needed.
-    fn open_command_bar_with(&mut self, prefix: &str) {
+    /// Format the active session's synced working directory with a trailing `/`
+    /// for prefilling the `Find file:` / `Write file:` minibuffer prompt.
+    fn dir_prompt_prefill(&self) -> String {
+        let dir = &self.session_manager.active_session().file_dir;
+        let mut s = dir.display().to_string();
+        if !s.ends_with(std::path::MAIN_SEPARATOR) {
+            s.push(std::path::MAIN_SEPARATOR);
+        }
+        s
+    }
+
+    fn open_file_prompt(&mut self, kind: FilePromptKind, prefill: String) {
         self.session_manager.close_completion();
-        self.command_mode = true;
-        self.command_input = prefix.to_string();
+        self.command_mode = false;
         self.command_error = None;
         self.command_confirm = None;
         self.pending_ctrl_x = false;
+        self.file_prompt = Some(FilePrompt {
+            kind,
+            input: prefill,
+            error: None,
+        });
+    }
+
+    /// Handle input while the Emacs/mg-style `Find file:` / `Write file:` prompt is open.
+    fn handle_file_prompt_key(&mut self, key: event::KeyEvent) {
+        match (key.modifiers, key.code) {
+            (KeyModifiers::NONE, KeyCode::Esc)
+            | (KeyModifiers::CONTROL, KeyCode::Char('g') | KeyCode::Char('G')) => {
+                self.file_prompt = None;
+                self.kill_after_save = false;
+            }
+            (KeyModifiers::NONE, KeyCode::Enter) => {
+                let Some(fp) = self.file_prompt.clone() else { return };
+                let raw = fp.input.trim().to_string();
+                match fp.kind {
+                    FilePromptKind::FindFile => {
+                        self.file_prompt = None;
+                        if raw.is_empty() {
+                            // Pressing Enter with empty input opens dired in the synced cwd.
+                            let dir = self
+                                .session_manager
+                                .active_session()
+                                .file_dir
+                                .to_string_lossy()
+                                .into_owned();
+                            self.open_dired(Some(&dir));
+                        } else {
+                            let resolved = self.session_manager.resolve_editor_path(&raw);
+                            if resolved.is_dir() {
+                                self.open_dired(Some(&resolved.to_string_lossy()));
+                            } else if self.open_file_guarded(&raw) {
+                                self.session_manager.active_session_mut().dired = None;
+                            }
+                        }
+                    }
+                    FilePromptKind::WriteFile => {
+                        if raw.is_empty() {
+                            if let Some(ref mut p) = self.file_prompt {
+                                p.error = Some("Enter a filename to save".into());
+                            }
+                            return;
+                        }
+                        let resolved = self.session_manager.resolve_editor_path(&raw);
+                        if resolved.is_dir() || raw.ends_with(std::path::MAIN_SEPARATOR) {
+                            if let Some(ref mut p) = self.file_prompt {
+                                p.error = Some("Path is a directory — add a filename".into());
+                            }
+                            return;
+                        }
+                        self.file_prompt = None;
+                        self.save_file_now(Some(&raw));
+                    }
+                }
+            }
+            (KeyModifiers::NONE, KeyCode::Backspace) => {
+                if let Some(ref mut fp) = self.file_prompt {
+                    fp.error = None;
+                    fp.input.pop();
+                }
+            }
+            (KeyModifiers::CONTROL, KeyCode::Char('u') | KeyCode::Char('U')) => {
+                if let Some(ref mut fp) = self.file_prompt {
+                    fp.error = None;
+                    fp.input.clear();
+                }
+            }
+            (KeyModifiers::CONTROL, KeyCode::Char('w') | KeyCode::Char('W')) => {
+                if let Some(ref mut fp) = self.file_prompt {
+                    fp.error = None;
+                    // Delete one path segment backward (like mg/bash Ctrl+W).
+                    while fp.input.ends_with(std::path::MAIN_SEPARATOR) && fp.input.len() > 1 {
+                        fp.input.pop();
+                    }
+                    while let Some(c) = fp.input.chars().last() {
+                        if c == std::path::MAIN_SEPARATOR {
+                            break;
+                        }
+                        fp.input.pop();
+                    }
+                }
+            }
+            (m, KeyCode::Char(c))
+                if (m.is_empty() || m == KeyModifiers::SHIFT) && !c.is_control() =>
+            {
+                if let Some(ref mut fp) = self.file_prompt {
+                    fp.error = None;
+                    fp.input.push(c);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Guarded file open: when the active buffer is dirty the first call
     /// arms a 5s discard window instead of wiping edits.
-    fn open_file_guarded(&mut self, path: &str) {
+    /// If `path` is a directory, opens the mg-style dired browser on it.
+    /// Returns `true` when the file (or directory) was opened.
+    fn open_file_guarded(&mut self, path: &str) -> bool {
+        let resolved = self.session_manager.resolve_editor_path(path);
+        if resolved.is_dir() {
+            self.open_dired(Some(&resolved.to_string_lossy()));
+            return true;
+        }
         let sid = self.session_manager.active_session().id;
         if self.session_manager.active_session().editor.dirty {
             let now = Instant::now();
@@ -3772,7 +4018,7 @@ impl App {
                 self.session_manager.active_session_mut().set_status(
                     "Buffer has unsaved changes — repeat to discard (:w to save first)".to_string(),
                 );
-                return;
+                return false;
             }
         }
         self.pending_discard = None;
@@ -3782,8 +4028,213 @@ impl App {
                 // Ctrl+Q must re-check the (now changed) dirty state.
                 self.pending_quit = None;
                 self.session_manager.active_session_mut().set_status(msg);
+                true
             }
-            Err(e) => self.session_manager.active_session_mut().set_status(e),
+            Err(e) => {
+                self.session_manager.active_session_mut().set_status(e);
+                false
+            }
+        }
+    }
+
+    /// Open the mg-style dired directory browser inside the SQL editor pane.
+    fn open_dired(&mut self, dir: Option<&str>) {
+        self.session_manager.close_completion();
+        let (target_dir, select_name) = if let Some(raw) = dir.filter(|s| !s.trim().is_empty()) {
+            let p = self.session_manager.resolve_editor_path(raw);
+            if p.is_file() {
+                let parent = p
+                    .parent()
+                    .filter(|par| !par.as_os_str().is_empty())
+                    .map(std::path::Path::to_path_buf)
+                    .unwrap_or_else(|| self.session_manager.active_session().file_dir.clone());
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned());
+                (parent, name)
+            } else {
+                (p, None)
+            }
+        } else if let Some(fp) = self
+            .session_manager
+            .active_session()
+            .editor
+            .file_path
+            .clone()
+        {
+            let parent = fp
+                .parent()
+                .filter(|par| !par.as_os_str().is_empty())
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_else(|| self.session_manager.active_session().file_dir.clone());
+            let name = fp
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned());
+            (parent, name)
+        } else {
+            (self.session_manager.active_session().file_dir.clone(), None)
+        };
+
+        let show_hidden = self
+            .session_manager
+            .active_session()
+            .dired
+            .as_ref()
+            .is_some_and(|d| d.show_hidden);
+        let state = DiredState::open(target_dir, show_hidden, select_name.as_deref());
+        let dir_label = state.dir.display().to_string();
+
+        self.active_window = ActiveWindow::Editor;
+        if matches!(
+            self.maximized_box,
+            Some(MaximizedBox::Results | MaximizedBox::Sidebar)
+        ) {
+            self.maximized_box = None;
+        }
+        let session = self.session_manager.active_session_mut();
+        session.mode = SessionMode::Query;
+        if state.error.is_none() {
+            session.file_dir = state.dir.clone();
+        }
+        session.dired = Some(state);
+        session.set_status(format!(
+            "Dired: {}  (Enter/f open · ^/Bksp up · g refresh · . hidden · q/Esc close)",
+            dir_label
+        ));
+    }
+
+    /// Open the highlighted dired entry: descend into a directory or load a file
+    /// into the SQL editor (closing dired once the file loads).
+    fn open_dired_selected(&mut self) {
+        let selected = self
+            .session_manager
+            .active_session()
+            .dired
+            .as_ref()
+            .and_then(|d| d.selected().cloned());
+        let Some(entry) = selected else { return };
+
+        if entry.is_dir {
+            let new_dir = {
+                let sess = self.session_manager.active_session_mut();
+                let dired = sess.dired.as_mut().unwrap();
+                dired.enter_dir(entry.path);
+                let dir = dired.dir.clone();
+                if dired.error.is_none() {
+                    sess.file_dir = dir.clone();
+                }
+                dir.display().to_string()
+            };
+            self.session_manager
+                .active_session_mut()
+                .set_status(format!("Dired: {}", new_dir));
+        } else {
+            let path_str = entry.path.to_string_lossy().into_owned();
+            if self.open_file_guarded(&path_str) {
+                self.session_manager.active_session_mut().dired = None;
+            }
+        }
+    }
+
+    /// Handle keys while the mg-style dired browser is active in the SQL editor pane.
+    fn handle_dired_key(&mut self, key: event::KeyEvent) {
+        let page = {
+            let frame = if self.mouse_capture { 2 } else { 0 };
+            self.editor_area.height.saturating_sub(frame).max(1) as isize
+        };
+        match (key.modifiers, key.code) {
+            (KeyModifiers::NONE, KeyCode::Char('n') | KeyCode::Char('j'))
+            | (KeyModifiers::CONTROL, KeyCode::Char('n'))
+            | (_, KeyCode::Down) => {
+                if let Some(dired) = self.session_manager.active_session_mut().dired.as_mut() {
+                    dired.move_cursor(1);
+                }
+            }
+            (KeyModifiers::NONE, KeyCode::Char('p') | KeyCode::Char('k'))
+            | (KeyModifiers::CONTROL, KeyCode::Char('p'))
+            | (_, KeyCode::Up) => {
+                if let Some(dired) = self.session_manager.active_session_mut().dired.as_mut() {
+                    dired.move_cursor(-1);
+                }
+            }
+            (_, KeyCode::PageDown) => {
+                if let Some(dired) = self.session_manager.active_session_mut().dired.as_mut() {
+                    dired.move_cursor(page);
+                }
+            }
+            (_, KeyCode::PageUp) | (KeyModifiers::ALT, KeyCode::Char('v')) => {
+                if let Some(dired) = self.session_manager.active_session_mut().dired.as_mut() {
+                    dired.move_cursor(-page);
+                }
+            }
+            (_, KeyCode::Home) | (KeyModifiers::SHIFT, KeyCode::Char('<'))
+            | (KeyModifiers::NONE, KeyCode::Char('<')) => {
+                if let Some(dired) = self.session_manager.active_session_mut().dired.as_mut() {
+                    dired.move_top();
+                }
+            }
+            (_, KeyCode::End) | (KeyModifiers::SHIFT, KeyCode::Char('>'))
+            | (KeyModifiers::NONE, KeyCode::Char('>')) => {
+                if let Some(dired) = self.session_manager.active_session_mut().dired.as_mut() {
+                    dired.move_bottom();
+                }
+            }
+            (KeyModifiers::NONE, KeyCode::Enter)
+            | (KeyModifiers::NONE, KeyCode::Char('f') | KeyCode::Char('e') | KeyCode::Char('o')) => {
+                self.open_dired_selected();
+            }
+            (KeyModifiers::NONE, KeyCode::Char('^') | KeyCode::Backspace)
+            | (KeyModifiers::SHIFT, KeyCode::Char('^')) => {
+                let new_dir = {
+                    let sess = self.session_manager.active_session_mut();
+                    let changed = sess.dired.as_mut().is_some_and(|d| d.go_parent());
+                    if changed {
+                        let dired = sess.dired.as_ref().unwrap();
+                        let dir = dired.dir.clone();
+                        if dired.error.is_none() {
+                            sess.file_dir = dir.clone();
+                        }
+                        Some(dir.display().to_string())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(dir) = new_dir {
+                    self.session_manager
+                        .active_session_mut()
+                        .set_status(format!("Dired: {}", dir));
+                }
+            }
+            (KeyModifiers::NONE, KeyCode::Char('g') | KeyCode::Char('r')) => {
+                if let Some(dired) = self.session_manager.active_session_mut().dired.as_mut() {
+                    dired.refresh();
+                }
+                self.session_manager
+                    .active_session_mut()
+                    .set_status("Dired refreshed");
+            }
+            (KeyModifiers::NONE, KeyCode::Char('.')) => {
+                let show = if let Some(dired) =
+                    self.session_manager.active_session_mut().dired.as_mut()
+                {
+                    dired.toggle_hidden();
+                    dired.show_hidden
+                } else {
+                    false
+                };
+                self.session_manager.active_session_mut().set_status(if show {
+                    "Dired: showing hidden files"
+                } else {
+                    "Dired: hiding hidden files"
+                });
+            }
+            (KeyModifiers::NONE, KeyCode::Char('q') | KeyCode::Esc)
+            | (KeyModifiers::CONTROL, KeyCode::Char('g')) => {
+                let session = self.session_manager.active_session_mut();
+                session.dired = None;
+                session.set_status("Dired closed");
+            }
+            _ => {}
         }
     }
 
@@ -3824,9 +4275,97 @@ impl App {
                 // Saving invalidates an armed quit: if work remains dirty in
                 // another tab, the next Ctrl+Q must warn again.
                 self.pending_quit = None;
-                self.session_manager.active_session_mut().set_status(msg);
+                if self.kill_after_save {
+                    self.kill_after_save = false;
+                    self.session_manager.editor_new_file();
+                    self.session_manager
+                        .active_session_mut()
+                        .set_status(format!("{} — buffer killed", msg));
+                } else {
+                    self.session_manager.active_session_mut().set_status(msg);
+                }
             }
-            Err(e) => self.session_manager.active_session_mut().set_status(e),
+            Err(e) => {
+                self.kill_after_save = false;
+                self.session_manager.active_session_mut().set_status(e);
+            }
+        }
+    }
+
+    /// Emacs/mg-style `Ctrl+X k` (kill-buffer): closes dired if active, or
+    /// kills the open file & editor buffer (prompting to save if modified).
+    fn kill_buffer_requested(&mut self) {
+        if self.session_manager.active_session().dired.is_some() {
+            let session = self.session_manager.active_session_mut();
+            session.dired = None;
+            session.set_status("Killed dired buffer");
+            return;
+        }
+        if self.session_manager.active_session().editor.dirty {
+            self.pending_kill_confirm = true;
+            return;
+        }
+        let label = self
+            .session_manager
+            .active_session()
+            .editor
+            .file_name()
+            .unwrap_or_else(|| "untitled".to_string());
+        self.pending_discard = None;
+        self.pending_quit = None;
+        self.session_manager.editor_new_file();
+        self.session_manager
+            .active_session_mut()
+            .set_status(format!("Killed buffer '{}'", label));
+    }
+
+    /// Handle `y` / `n` / `c` (or Esc / Ctrl+G) while the kill-buffer save prompt is open.
+    fn handle_kill_confirm_key(&mut self, key: event::KeyEvent) {
+        match (key.modifiers, key.code) {
+            (KeyModifiers::NONE | KeyModifiers::SHIFT, KeyCode::Char('y') | KeyCode::Char('Y')) => {
+                self.pending_kill_confirm = false;
+                let has_path = self
+                    .session_manager
+                    .active_session()
+                    .editor
+                    .file_path
+                    .is_some();
+                if has_path {
+                    self.kill_after_save = true;
+                    self.save_file_now(None);
+                } else {
+                    self.kill_after_save = true;
+                    let prefill = self.dir_prompt_prefill();
+                    self.open_file_prompt(FilePromptKind::WriteFile, prefill);
+                }
+            }
+            (KeyModifiers::NONE | KeyModifiers::SHIFT, KeyCode::Char('n') | KeyCode::Char('N')) => {
+                self.pending_kill_confirm = false;
+                self.kill_after_save = false;
+                let label = self
+                    .session_manager
+                    .active_session()
+                    .editor
+                    .file_name()
+                    .unwrap_or_else(|| "untitled".to_string());
+                self.pending_discard = None;
+                self.pending_quit = None;
+                self.session_manager.editor_new_file();
+                self.session_manager.active_session_mut().set_status(format!(
+                    "Killed buffer '{}' (unsaved changes discarded)",
+                    label
+                ));
+            }
+            (KeyModifiers::NONE | KeyModifiers::SHIFT, KeyCode::Char('c') | KeyCode::Char('C'))
+            | (KeyModifiers::NONE, KeyCode::Esc)
+            | (KeyModifiers::CONTROL, KeyCode::Char('g') | KeyCode::Char('G')) => {
+                self.pending_kill_confirm = false;
+                self.kill_after_save = false;
+                self.session_manager
+                    .active_session_mut()
+                    .set_status("Kill buffer cancelled");
+            }
+            _ => {}
         }
     }
 
@@ -3869,6 +4408,10 @@ impl App {
                     return;
                 }
                 self.open_file_guarded(&rest);
+            }
+            "dired" | "dir" => {
+                let arg = if rest.is_empty() { None } else { Some(rest.as_str()) };
+                self.open_dired(arg);
             }
             "w" | "write" | "save" | "w!" => {
                 let arg = if rest.is_empty() { None } else { Some(rest.as_str()) };
@@ -3950,6 +4493,36 @@ impl App {
                 }
                 self.request_quit();
             }
+            "color" => {
+                if rest.is_empty() {
+                    let cur = self.session_manager.active_session().env_color;
+                    let msg = match cur {
+                        Some(c) => format!(
+                            "Environment color: {:?}  (use :color red|green|blue|yellow|cyan|magenta|orange|#RRGGBB|none)",
+                            c
+                        ),
+                        None => "Environment color: none  (use :color red|green|blue|yellow|cyan|magenta|orange|#RRGGBB|none)".to_string(),
+                    };
+                    self.session_manager.active_session_mut().set_status(msg);
+                } else {
+                    match crate::cli::parse_env_color(&rest) {
+                        Ok(parsed) => {
+                            let sess = self.session_manager.active_session_mut();
+                            sess.env_color = parsed;
+                            match parsed {
+                                Some(_) => sess.set_status(format!("Environment color set to '{}'", rest)),
+                                None => sess.set_status("Environment color cleared"),
+                            }
+                        }
+                        Err(err) => {
+                            self.command_mode = true;
+                            self.command_input = cmd.to_string();
+                            self.command_error = Some(err);
+                            return;
+                        }
+                    }
+                }
+            }
             _ => {}
         }
         if matches!(
@@ -3974,6 +4547,9 @@ impl App {
                 | "q"
                 | "quit"
                 | "wq"
+                | "color"
+                | "dired"
+                | "dir"
         ) {
             return;
         }
@@ -3990,7 +4566,7 @@ impl App {
                 self.command_mode = true;
                 self.command_input = cmd.to_string();
                 self.command_error = Some(format!(
-                    "Unknown command: '{}' (try e <path> · w [<path>] · transpose · diff · @file.sql · clear)",
+                    "Unknown command: '{}' (try e <path> · dired [dir] · w [<path>] · color <name> · transpose · diff · @file.sql · clear)",
                     cmd
                 ));
             }
@@ -5558,6 +6134,13 @@ impl App {
             dlg.password = entry.password.clone().unwrap_or_default();
             let field = dlg.active_field;
             dlg.select_field(field);
+            sess.env_color = match entry.color.as_deref() {
+                Some(spec) => crate::cli::parse_env_color(spec)
+                    .ok()
+                    .flatten()
+                    .or(self.config.env_color),
+                None => self.config.env_color,
+            };
             sess.set_status(format!(
                 "Loaded saved connection '{}' ({}/{}) — Alt+N/P cycles",
                 entry.name,
@@ -5628,7 +6211,27 @@ impl App {
     }
 
     fn ui(&mut self, f: &mut Frame) {
-        let size = f.area();
+        let full_size = f.area();
+        let env_color = self.session_manager.active_session().env_color;
+
+        // Toad-style environment color frame around the entire app.
+        // In Mouse:OFF native-copy mode, omit the left/right vertical borders
+        // so terminal drag-selection copies clean SQL/results without `│`.
+        let size = if let Some(color) = env_color {
+            let borders = if self.mouse_capture {
+                ratatui::widgets::Borders::ALL
+            } else {
+                ratatui::widgets::Borders::TOP | ratatui::widgets::Borders::BOTTOM
+            };
+            let outer = ratatui::widgets::Block::default()
+                .borders(borders)
+                .border_style(Style::default().fg(color));
+            let inner = outer.inner(full_size);
+            f.render_widget(outer, full_size);
+            inner
+        } else {
+            full_size
+        };
 
         if self.show_startup_help {
             self.help_area = size;
@@ -5807,16 +6410,20 @@ impl App {
                 if self.editor_area.height > 0 {
                     let frame = if self.mouse_capture { 2 } else { 0 };
                     let vis_height = self.editor_area.height.saturating_sub(frame) as usize;
-                    let gutter = self.editor_gutter_width();
-                    let vis_width = self
-                        .editor_area
-                        .width
-                        .saturating_sub(frame * 2 + gutter)
-                        as usize;
-                    self.session_manager
-                        .active_session_mut()
-                        .editor
-                        .ensure_cursor_visible_sized(vis_height, vis_width.max(1));
+                    if let Some(dired) = self.session_manager.active_session_mut().dired.as_mut() {
+                        dired.ensure_cursor_visible(vis_height);
+                    } else {
+                        let gutter = self.editor_gutter_width();
+                        let vis_width = self
+                            .editor_area
+                            .width
+                            .saturating_sub(frame * 2 + gutter)
+                            as usize;
+                        self.session_manager
+                            .active_session_mut()
+                            .editor
+                            .ensure_cursor_visible_sized(vis_height, vis_width.max(1));
+                    }
                 }
 
                 let session = self.session_manager.active_session();
@@ -5825,23 +6432,33 @@ impl App {
 
                 match self.maximized_box {
                     Some(MaximizedBox::Editor) => {
-                        render_editor(
-                            session,
-                            self.active_window == ActiveWindow::Editor,
-                            self.mouse_capture,
-                            editor_hl.as_ref(),
-                            f,
-                            self.editor_area,
-                        );
-                        if self.active_window == ActiveWindow::Editor {
-                            if let Some(popup) = session.completion.as_ref() {
-                                render_completion_popup(
-                                    session,
-                                    popup,
-                                    self.mouse_capture,
-                                    f,
-                                    self.editor_area,
-                                );
+                        if let Some(dired) = session.dired.as_ref() {
+                            render_dired(
+                                dired,
+                                self.active_window == ActiveWindow::Editor,
+                                self.mouse_capture,
+                                f,
+                                self.editor_area,
+                            );
+                        } else {
+                            render_editor(
+                                session,
+                                self.active_window == ActiveWindow::Editor,
+                                self.mouse_capture,
+                                editor_hl.as_ref(),
+                                f,
+                                self.editor_area,
+                            );
+                            if self.active_window == ActiveWindow::Editor {
+                                if let Some(popup) = session.completion.as_ref() {
+                                    render_completion_popup(
+                                        session,
+                                        popup,
+                                        self.mouse_capture,
+                                        f,
+                                        self.editor_area,
+                                    );
+                                }
                             }
                         }
                     }
@@ -5869,23 +6486,33 @@ impl App {
                         render_right_panel(session, f, self.sidebar_area);
                     }
                     None => {
-                        render_editor(
-                            session,
-                            self.active_window == ActiveWindow::Editor,
-                            self.mouse_capture,
-                            editor_hl.as_ref(),
-                            f,
-                            self.editor_area,
-                        );
-                        if self.active_window == ActiveWindow::Editor {
-                            if let Some(popup) = session.completion.as_ref() {
-                                render_completion_popup(
-                                    session,
-                                    popup,
-                                    self.mouse_capture,
-                                    f,
-                                    self.editor_area,
-                                );
+                        if let Some(dired) = session.dired.as_ref() {
+                            render_dired(
+                                dired,
+                                self.active_window == ActiveWindow::Editor,
+                                self.mouse_capture,
+                                f,
+                                self.editor_area,
+                            );
+                        } else {
+                            render_editor(
+                                session,
+                                self.active_window == ActiveWindow::Editor,
+                                self.mouse_capture,
+                                editor_hl.as_ref(),
+                                f,
+                                self.editor_area,
+                            );
+                            if self.active_window == ActiveWindow::Editor {
+                                if let Some(popup) = session.completion.as_ref() {
+                                    render_completion_popup(
+                                        session,
+                                        popup,
+                                        self.mouse_capture,
+                                        f,
+                                        self.editor_area,
+                                    );
+                                }
                             }
                         }
                         let current_res = session
@@ -5912,6 +6539,7 @@ impl App {
 
                 // Place the real (blinking) terminal cursor inside the editor
                 if self.active_window == ActiveWindow::Editor
+                    && session.dired.is_none()
                     && (self.maximized_box.is_none()
                         || self.maximized_box == Some(MaximizedBox::Editor))
                 {
@@ -5982,6 +6610,21 @@ impl App {
             let bar = chunks[2];
             let prefix_w = format!(" I-search {} [{}]: ", if forward { "forward" } else { "backward" }, Self::search_target_label(target)).chars().count() as u16;
             let cx = (bar.x + prefix_w + query.chars().count() as u16 + 1)
+                .min(bar.right().saturating_sub(1));
+            f.set_cursor_position(Position::new(cx, bar.y));
+        } else if self.pending_kill_confirm {
+            let label = session
+                .editor
+                .file_name()
+                .unwrap_or_else(|| "untitled".to_string());
+            render_kill_confirm_bar(&label, f, chunks[2]);
+        } else if let Some(ref fp) = self.file_prompt {
+            let label = fp.kind.label();
+            render_file_prompt_bar(label, &fp.input, fp.error.as_deref(), f, chunks[2]);
+            let bar = chunks[2];
+            let cx = (bar.x
+                + label.chars().count() as u16
+                + fp.input.chars().count() as u16)
                 .min(bar.right().saturating_sub(1));
             f.set_cursor_position(Position::new(cx, bar.y));
         } else if self.command_mode {
@@ -6373,6 +7016,7 @@ mod tests {
             session_refresh_secs: 60,
             clipboard_command: None,
             mouse_capture: true,
+            env_color: None,
             saved_connections: Vec::new(),
         };
         App::new(config, SessionManager::new()).expect("app")
@@ -6912,18 +7556,23 @@ mod tests {
         app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('g')));
         assert!(!app.pending_ctrl_x);
 
-        // Ctrl+X Ctrl+F opens the command bar prefilled with `e `.
+        // Ctrl+X Ctrl+F opens the `Find file:` prompt prefilled with `<file_dir>/` (no `e `).
         app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('x')));
         app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('f')));
-        assert!(app.command_mode);
-        assert_eq!(app.command_input, "e ");
+        assert!(!app.command_mode);
+        let fp = app.file_prompt.as_ref().expect("Find file prompt");
+        assert_eq!(fp.kind, FilePromptKind::FindFile);
+        assert!(fp.input.ends_with(std::path::MAIN_SEPARATOR));
 
-        // Ctrl+X Ctrl+S on untitled opens `w ` instead of erroring.
+        // Ctrl+X Ctrl+S on untitled opens `Write file:` prompt prefilled with `<file_dir>/` (no `w `).
         app.handle_key(key(KeyModifiers::NONE, KeyCode::Esc));
+        assert!(app.file_prompt.is_none());
         app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('x')));
         app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('s')));
-        assert!(app.command_mode);
-        assert_eq!(app.command_input, "w ");
+        assert!(!app.command_mode);
+        let wp = app.file_prompt.as_ref().expect("Write file prompt");
+        assert_eq!(wp.kind, FilePromptKind::WriteFile);
+        assert!(wp.input.ends_with(std::path::MAIN_SEPARATOR));
 
         // Stray keys don't get swallowed: prefix drops, key works normally.
         app.handle_key(key(KeyModifiers::NONE, KeyCode::Esc));
@@ -7193,6 +7842,7 @@ mod tests {
                 db_type: Some(crate::db::DbType::Oracle),
                 database: None,
                 sslmode: None,
+                color: None,
             },
             ConnectionEntry {
                 name: "pg-dev".into(),
@@ -7204,6 +7854,7 @@ mod tests {
                 db_type: Some(crate::db::DbType::Postgres),
                 database: Some("myapp".into()),
                 sslmode: None,
+                color: None,
             },
         ];
         app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('o')));
@@ -7342,5 +7993,287 @@ mod tests {
         app.toggle_mouse_capture();
         assert!(app.mouse_capture);
         assert!(!app.sidebar_hidden());
+    }
+
+    #[test]
+    fn env_color_draws_outer_border_and_respects_mouse_off() {
+        use ratatui::backend::TestBackend;
+        let mut app = test_app();
+        app.show_startup_help = false;
+
+        // `:color red` sets the active session's environment color.
+        app.run_command("color red", false);
+        assert_eq!(
+            app.session_manager.active_session().env_color,
+            Some(Color::Red)
+        );
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        terminal.draw(|f| app.ui(f)).unwrap();
+        let buf = terminal.backend().buffer();
+        // Top-left corner has red outer border in Mouse:ON mode.
+        assert_eq!(buf[(0, 0)].symbol(), "┌");
+        assert_eq!(buf[(0, 0)].fg, Color::Red);
+        assert_eq!(buf[(0, 5)].symbol(), "│");
+        assert_eq!(buf[(0, 5)].fg, Color::Red);
+        // Editor is inset by 1 cell on left/right.
+        assert_eq!(app.editor_area.x, 1);
+
+        // In Mouse:OFF mode, left/right outer borders are omitted so drag-copy stays clean.
+        app.toggle_mouse_capture();
+        terminal.draw(|f| app.ui(f)).unwrap();
+        let buf_off = terminal.backend().buffer();
+        assert_eq!(buf_off[(0, 0)].symbol(), "─");
+        assert_eq!(buf_off[(0, 0)].fg, Color::Red);
+        assert_eq!(app.editor_area.x, 0);
+        assert_eq!(app.editor_area.width, 80);
+
+        // `:color none` clears it.
+        app.run_command("color none", false);
+        assert_eq!(app.session_manager.active_session().env_color, None);
+    }
+
+    #[test]
+    fn dired_opens_via_ctrl_x_d_browses_and_loads_sql_file() {
+        use ratatui::backend::TestBackend;
+        let tmp = std::env::temp_dir().join(format!(
+            "frog_app_dired_test_{}_{}",
+            std::process::id(),
+            chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("sub")).unwrap();
+        std::fs::write(tmp.join("query.sql"), "SELECT 42 FROM dual;\n").unwrap();
+        std::fs::write(tmp.join("sub").join("nested.sql"), "SELECT 99;\n").unwrap();
+
+        let mut app = test_app();
+        app.show_startup_help = false;
+
+        // `:dired <tmp>` opens dired inside the SQL editor pane.
+        app.run_command(&format!("dired {}", tmp.display()), false);
+        assert!(app.session_manager.active_session().dired.is_some());
+        assert_eq!(app.active_window, ActiveWindow::Editor);
+
+        // Render dired inside the editor area to verify no panic and content is shown.
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|f| app.ui(f)).unwrap();
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rendered.contains("Dired"), "rendered:\n{rendered}");
+        assert!(rendered.contains("query.sql"), "rendered:\n{rendered}");
+
+        // Navigate down past `..` and `sub` onto `query.sql` and open with Enter.
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Char('n')));
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Char('n')));
+        assert_eq!(
+            app.session_manager
+                .active_session()
+                .dired
+                .as_ref()
+                .unwrap()
+                .selected()
+                .unwrap()
+                .name,
+            "query.sql"
+        );
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Enter));
+        assert!(app.session_manager.active_session().dired.is_none());
+        assert_eq!(
+            app.session_manager.active_session().editor.text(),
+            "SELECT 42 FROM dual;\n"
+        );
+
+        // `Ctrl+X d` re-opens dired in the open file's parent directory, highlighting `query.sql`.
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('x')));
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Char('d')));
+        assert_eq!(
+            app.session_manager
+                .active_session()
+                .dired
+                .as_ref()
+                .unwrap()
+                .selected()
+                .unwrap()
+                .name,
+            "query.sql"
+        );
+
+        // `q` closes dired without modifying the editor buffer.
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Char('q')));
+        assert!(app.session_manager.active_session().dired.is_none());
+
+        // `:e <dir>` also opens dired on that directory.
+        app.run_command(&format!("e {}", tmp.join("sub").display()), false);
+        assert!(app.session_manager.active_session().dired.is_some());
+        assert!(app
+            .session_manager
+            .active_session()
+            .dired
+            .as_ref()
+            .unwrap()
+            .entries
+            .iter()
+            .any(|e| e.name == "nested.sql"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ctrl_x_k_kills_buffer_and_prompts_to_save_when_modified() {
+        let tmp = std::env::temp_dir().join(format!(
+            "frog_kill_buf_test_{}_{}",
+            std::process::id(),
+            chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let sql_path = tmp.join("script.sql");
+        std::fs::write(&sql_path, "SELECT 1;\n").unwrap();
+
+        let mut app = test_app();
+        app.show_startup_help = false;
+
+        // 1. Clean open file: Ctrl+X k kills it immediately without prompting.
+        app.open_file_guarded(&sql_path.to_string_lossy());
+        assert!(app.session_manager.active_session().editor.file_path.is_some());
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('x')));
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Char('k')));
+        assert!(!app.pending_kill_confirm);
+        assert!(app.session_manager.active_session().editor.file_path.is_none());
+        assert_eq!(app.session_manager.active_session().editor.text(), "");
+
+        // 2. Modified open file + 'c' (cancel): prompts and keeps buffer intact.
+        app.open_file_guarded(&sql_path.to_string_lossy());
+        app.session_manager.active_session_mut().editor.insert_char('!');
+        assert!(app.session_manager.active_session().editor.dirty);
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('x')));
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Char('k')));
+        assert!(app.pending_kill_confirm);
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Char('c')));
+        assert!(!app.pending_kill_confirm);
+        assert!(app.session_manager.active_session().editor.dirty);
+        assert!(app.session_manager.active_session().editor.file_path.is_some());
+
+        // 3. Modified open file + 'n': discards changes and kills buffer.
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('x')));
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Char('k')));
+        assert!(app.pending_kill_confirm);
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Char('n')));
+        assert!(!app.pending_kill_confirm);
+        assert!(app.session_manager.active_session().editor.file_path.is_none());
+        assert_eq!(app.session_manager.active_session().editor.text(), "");
+        assert_eq!(std::fs::read_to_string(&sql_path).unwrap(), "SELECT 1;\n");
+
+        // 4. Modified open file + 'y': saves to disk and kills buffer.
+        app.open_file_guarded(&sql_path.to_string_lossy());
+        app.session_manager
+            .active_session_mut()
+            .editor
+            .set_text("SELECT 2;\n");
+        app.session_manager.active_session_mut().editor.dirty = true;
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('x')));
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Char('k')));
+        assert!(app.pending_kill_confirm);
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Char('y')));
+        assert!(!app.pending_kill_confirm);
+        assert!(app.session_manager.active_session().editor.file_path.is_none());
+        assert_eq!(app.session_manager.active_session().editor.text(), "");
+        assert_eq!(std::fs::read_to_string(&sql_path).unwrap(), "SELECT 2;\n");
+
+        // 5. Modified untitled buffer + 'y': opens `Write file:` prompt, saving kills buffer.
+        let new_path = tmp.join("saved.sql");
+        app.session_manager
+            .active_session_mut()
+            .editor
+            .insert_char('X');
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('x')));
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Char('k')));
+        assert!(app.pending_kill_confirm);
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Char('y')));
+        assert!(app.file_prompt.is_some());
+        assert_eq!(app.file_prompt.as_ref().unwrap().kind, FilePromptKind::WriteFile);
+        app.file_prompt.as_mut().unwrap().input = new_path.to_string_lossy().into_owned();
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Enter));
+        assert!(app.file_prompt.is_none());
+        assert!(app.session_manager.active_session().editor.file_path.is_none());
+        assert_eq!(app.session_manager.active_session().editor.text(), "");
+        assert_eq!(std::fs::read_to_string(&new_path).unwrap(), "X");
+
+        // 6. Dired open: Ctrl+X k closes dired.
+        app.open_dired(Some(&tmp.to_string_lossy()));
+        assert!(app.session_manager.active_session().dired.is_some());
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('x')));
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Char('k')));
+        assert!(app.session_manager.active_session().dired.is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ctrl_x_f_and_save_share_synced_dir_and_enter_opens_dired() {
+        let tmp = std::env::temp_dir().join(format!(
+            "frog_sync_dir_test_{}_{}",
+            std::process::id(),
+            chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let canonical_tmp = std::fs::canonicalize(&tmp).unwrap();
+
+        let mut app = test_app();
+        app.show_startup_help = false;
+
+        // Opening dired in `tmp` syncs `file_dir` to `tmp`.
+        app.open_dired(Some(&tmp.to_string_lossy()));
+        assert_eq!(app.session_manager.active_session().file_dir, canonical_tmp);
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Char('q')));
+
+        // Ctrl+X Ctrl+F immediately followed by Enter opens dired in that synced directory.
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('x')));
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('f')));
+        assert_eq!(
+            app.file_prompt.as_ref().unwrap().input,
+            format!("{}/", canonical_tmp.display())
+        );
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Enter));
+        assert!(app.file_prompt.is_none());
+        assert_eq!(
+            app.session_manager
+                .active_session()
+                .dired
+                .as_ref()
+                .unwrap()
+                .dir,
+            canonical_tmp
+        );
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Char('q')));
+
+        // Saving an untitled buffer via Ctrl+X Ctrl+S defaults to the exact same directory!
+        app.session_manager
+            .active_session_mut()
+            .editor
+            .set_text("SELECT 123;");
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('x')));
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('s')));
+        assert_eq!(
+            app.file_prompt.as_ref().unwrap().input,
+            format!("{}/", canonical_tmp.display())
+        );
+        for c in "synced.sql".chars() {
+            app.handle_key(key(KeyModifiers::NONE, KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Enter));
+        assert!(canonical_tmp.join("synced.sql").is_file());
+        assert_eq!(
+            std::fs::read_to_string(canonical_tmp.join("synced.sql")).unwrap(),
+            "SELECT 123;"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

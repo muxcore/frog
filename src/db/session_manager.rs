@@ -1092,6 +1092,9 @@ impl SqlEditor {
 pub struct Session {
     pub id: usize,
     pub name: String,
+    /// Optional Toad-style environment border & accent color (`FROG_COLOR`,
+    /// `--color`, `config.yml` connection/ui `color`, or `:color <name>`).
+    pub env_color: Option<ratatui::style::Color>,
     pub is_connected: bool,
     pub connecting: bool,
     pub connect_error: Option<String>,
@@ -1107,6 +1110,11 @@ pub struct Session {
     /// header + TSV (no box borders) on release via `selected_table_text`.
     pub table_selection: Option<TableSelection>,
     pub editor: SqlEditor,
+    /// Synced working directory for open (`Ctrl+X Ctrl+F`), save (`Ctrl+X Ctrl+S`/`Ctrl+W`),
+    /// and dired (`Ctrl+X d`). Updated whenever a file is opened/saved or dired navigates.
+    pub file_dir: PathBuf,
+    /// Optional mg-style directory browser hosted inside the SQL editor pane (`Ctrl+X d` / `:dired`).
+    pub dired: Option<crate::tui::dired::DiredState>,
     /// Current mouse-drag text selection in the editor (None = no
     /// selection). Copied to the clipboard on mouse release.
     pub editor_selection: Option<EditorSelection>,
@@ -1955,6 +1963,7 @@ impl Session {
         Self {
             id,
             name: format!("Session {}", id),
+            env_color: None,
             is_connected: false,
             connecting: false,
             connect_error: None,
@@ -1967,6 +1976,8 @@ impl Session {
             col_scroll_offset: 0,
             table_selection: None,
             editor: SqlEditor::new(),
+            file_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            dired: None,
             editor_selection: None,
             mode: SessionMode::Query,
             pending_query: false,
@@ -2472,6 +2483,8 @@ impl SessionManager {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let mut session = Session::new(id);
         session.conn_dialog = self.sessions[self.active_idx].conn_dialog.clone();
+        session.env_color = self.sessions[self.active_idx].env_color;
+        session.file_dir = self.sessions[self.active_idx].file_dir.clone();
 
         // If active session is connected, auto-connect the new session with same params
         let active = &self.sessions[self.active_idx];
@@ -2603,11 +2616,22 @@ impl SessionManager {
         self.sessions.iter().any(|s| s.editor.dirty)
     }
 
+    /// Expand `~` and resolve relative paths against the active session's synced
+    /// `file_dir` so open, save, and dired always share the same directory.
+    pub fn resolve_editor_path(&self, raw: &str) -> PathBuf {
+        let expanded = Self::expand_editor_path(raw);
+        if expanded.is_absolute() {
+            expanded
+        } else {
+            self.sessions[self.active_idx].file_dir.join(expanded)
+        }
+    }
+
     /// Open `raw` into the active tab's editor: size cap, binary (NUL)
     /// rejection, strict UTF-8 decode, CRLF normalization. Marks the buffer
     /// clean with the resolved path on success.
     pub fn editor_open_file(&mut self, raw: &str) -> Result<String, String> {
-        let path = Self::expand_editor_path(raw);
+        let path = self.resolve_editor_path(raw);
         let meta = std::fs::metadata(&path)
             .map_err(|e| format!("Cannot open '{}': {}", path.display(), e))?;
         if !meta.is_file() {
@@ -2648,6 +2672,9 @@ impl SessionManager {
         })?;
         let line_count = text.lines().count().max(1);
         let sess = &mut self.sessions[self.active_idx];
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            sess.file_dir = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        }
         sess.editor.load_file_text(path.clone(), &text);
         sess.editor_selection = None;
         sess.completion = None;
@@ -2665,7 +2692,7 @@ impl SessionManager {
     /// directories and writes atomically (temp + rename) where possible.
     pub fn editor_save_file(&mut self, raw: Option<&str>) -> Result<String, String> {
         let target: PathBuf = match raw {
-            Some(r) if !r.trim().is_empty() => Self::expand_editor_path(r),
+            Some(r) if !r.trim().is_empty() => self.resolve_editor_path(r),
             _ => self.sessions[self.active_idx]
                 .editor
                 .file_path
@@ -2738,6 +2765,9 @@ impl SessionManager {
         let bytes = text.len();
         let line_count = text.lines().count().max(1);
         let sess = &mut self.sessions[self.active_idx];
+        if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+            sess.file_dir = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        }
         sess.editor.mark_saved(Some(target.clone()));
         Ok(format!(
             "Saved '{}' ({} lines, {} bytes)",

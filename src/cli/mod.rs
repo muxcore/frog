@@ -54,6 +54,7 @@ descriptor belongs to its backend (switching backend drops its host/port).\n\
     FROG_CLIPBOARD_CMD='clip.exe' (custom copy helper; auto-detected on WSL/Windows)\n\
     FROG_NO_MOUSE=true (--no-mouse; native terminal drag-copy & right-click paste)\n\
     FROG_MAX_VALUE_BYTES=2000 (per-value display/wire cap; […truncated N bytes] past it)\n\
+    FROG_COLOR=red (environment border & accent: red|green|blue|yellow|cyan|magenta|orange|#RRGGBB|none)\n\
     FROG_SSLMODE=disable saves the TLS handshake bytes on trusted LANs (default)\n\
 \n\
   A .env file in the startup directory is read as a fallback for all of the above.\n"
@@ -104,6 +105,11 @@ pub struct CliArgs {
     /// right-click paste, like PuTTY; toggle anytime with Alt+M).
     #[arg(long = "no-mouse", env = "FROG_NO_MOUSE")]
     pub no_mouse: bool,
+
+    /// Environment border & accent color (e.g. red, green, blue, yellow, cyan,
+    /// magenta, orange, white, gray, #RRGGBB, or none).
+    #[arg(long = "color", env = "FROG_COLOR")]
+    pub color: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,6 +136,9 @@ pub struct ConnectionEntry {
     /// Optional Postgres TLS mode (`disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full`).
     #[serde(default)]
     pub sslmode: Option<String>,
+    /// Optional environment border & accent color (e.g. `red`, `green`, `blue`, `yellow`, `#RRGGBB`).
+    #[serde(default)]
+    pub color: Option<String>,
 }
 
 impl std::fmt::Debug for ConnectionEntry {
@@ -144,6 +153,7 @@ impl std::fmt::Debug for ConnectionEntry {
             .field("db_type", &self.db_type)
             .field("database", &self.database)
             .field("sslmode", &self.sslmode)
+            .field("color", &self.color)
             .finish()
     }
 }
@@ -151,12 +161,16 @@ impl std::fmt::Debug for ConnectionEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UiConfig {
     pub null_display: Option<String>,
+    /// Default environment border & accent color (overridden by FROG_COLOR / --color / connection color).
+    #[serde(default)]
+    pub color: Option<String>,
 }
 
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
             null_display: Some("(NULL)".into()),
+            color: None,
         }
     }
 }
@@ -189,7 +203,65 @@ pub struct Config {
     pub session_refresh_secs: u64,
     pub clipboard_command: Option<String>,
     pub mouse_capture: bool,
+    pub env_color: Option<ratatui::style::Color>,
     pub saved_connections: Vec<ConnectionEntry>,
+}
+
+/// Parse an environment color name or `#RRGGBB` hex string into a ratatui `Color`.
+/// Returns `Ok(None)` for `"none"`, `"off"`, `"default"`, or empty string.
+pub fn parse_env_color(spec: &str) -> Result<Option<ratatui::style::Color>, String> {
+    use ratatui::style::Color;
+    let s = spec.trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    let lower = s.to_ascii_lowercase();
+    match lower.as_str() {
+        "none" | "off" | "default" => Ok(None),
+        "red" => Ok(Some(Color::Red)),
+        "green" => Ok(Some(Color::Green)),
+        "blue" => Ok(Some(Color::Blue)),
+        "yellow" => Ok(Some(Color::Yellow)),
+        "cyan" => Ok(Some(Color::Cyan)),
+        "magenta" | "purple" => Ok(Some(Color::Magenta)),
+        "white" => Ok(Some(Color::White)),
+        "gray" | "grey" => Ok(Some(Color::Gray)),
+        "orange" => Ok(Some(Color::Rgb(255, 165, 0))),
+        "lightred" | "light-red" | "light_red" | "bright-red" | "bright_red" => {
+            Ok(Some(Color::LightRed))
+        }
+        "lightgreen" | "light-green" | "light_green" | "bright-green" | "bright_green" => {
+            Ok(Some(Color::LightGreen))
+        }
+        "lightblue" | "light-blue" | "light_blue" | "bright-blue" | "bright_blue" => {
+            Ok(Some(Color::LightBlue))
+        }
+        "lightyellow" | "light-yellow" | "light_yellow" | "bright-yellow" | "bright_yellow" => {
+            Ok(Some(Color::LightYellow))
+        }
+        "lightcyan" | "light-cyan" | "light_cyan" | "bright-cyan" | "bright_cyan" => {
+            Ok(Some(Color::LightCyan))
+        }
+        "lightmagenta" | "light-magenta" | "light_magenta" | "bright-magenta"
+        | "bright_magenta" => Ok(Some(Color::LightMagenta)),
+        _ => {
+            if let Some(hex) = lower.strip_prefix('#') {
+                if hex.len() == 6 {
+                    if let (Ok(r), Ok(g), Ok(b)) = (
+                        u8::from_str_radix(&hex[0..2], 16),
+                        u8::from_str_radix(&hex[2..4], 16),
+                        u8::from_str_radix(&hex[4..6], 16),
+                    ) {
+                        return Ok(Some(Color::Rgb(r, g, b)));
+                    }
+                }
+            }
+            Err(format!(
+                "unknown color '{}' (expected red, green, blue, yellow, cyan, magenta, orange, white, gray, #RRGGBB, or none)",
+                s
+            ))
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -355,6 +427,28 @@ impl Config {
             .and_then(|c| c.ui.clone())
             .unwrap_or_default();
 
+        // Environment color: CLI `--color` / real env `FROG_COLOR` > `.env` `FROG_COLOR`
+        // > named saved connection `color` > `config.yml` `ui.color` > None.
+        let color_candidates: [(&str, Option<&str>); 4] = [
+            ("--color / FROG_COLOR", args.color.as_deref()),
+            ("FROG_COLOR (.env)", dotenv_map.get("FROG_COLOR").map(String::as_str)),
+            ("connection color", named.and_then(|e| e.color.as_deref())),
+            ("ui.color", ui.color.as_deref()),
+        ];
+        let mut env_color = None;
+        for (src, cand) in color_candidates {
+            let Some(raw) = cand else { continue };
+            match parse_env_color(raw) {
+                Ok(parsed) => {
+                    env_color = parsed;
+                    break;
+                }
+                Err(err) => {
+                    eprintln!("frog: warning: ignoring invalid {}: {}", src, err);
+                }
+            }
+        }
+
         let max_history = config_file
             .as_ref()
             .and_then(|c| c.defaults.as_ref())
@@ -432,6 +526,7 @@ impl Config {
             session_refresh_secs,
             clipboard_command,
             mouse_capture,
+            env_color,
             saved_connections,
         }
     }
@@ -451,6 +546,7 @@ impl Config {
             db_type: Some(connection.db_type),
             database: Some(connection.database.clone()),
             sslmode: connection.sslmode.clone(),
+            color: None,
         }]
     }
 
@@ -1499,6 +1595,7 @@ mod tests {
             db_type: Some(DbType::Postgres),
             database: Some("myapp".into()),
             sslmode: None,
+            color: None,
         };
         let c = Config::resolve_connection(&parse_args(), &empty, Some(&entry));
         assert_eq!(c.db_type, DbType::Postgres);
@@ -1546,6 +1643,7 @@ mod tests {
             db_type: Some(DbType::Postgres),
             database: Some("app".into()),
             sslmode: Some("verify-full".into()),
+            color: None,
         };
         let dbg_entry = format!("{:?}", entry);
         assert!(!dbg_entry.contains("super_secret_pw"));
@@ -1567,5 +1665,34 @@ mod tests {
         let cfg: ConfigFile = serde_yaml::from_str("defaults:\n  mouse_capture: false\n")
             .expect("parse yaml");
         assert_eq!(cfg.defaults.and_then(|d| d.mouse_capture), Some(false));
+    }
+
+    #[test]
+    fn parse_env_color_supports_named_hex_and_none() {
+        use ratatui::style::Color;
+        assert_eq!(parse_env_color("red").unwrap(), Some(Color::Red));
+        assert_eq!(parse_env_color("GREEN").unwrap(), Some(Color::Green));
+        assert_eq!(parse_env_color(" blue ").unwrap(), Some(Color::Blue));
+        assert_eq!(parse_env_color("yellow").unwrap(), Some(Color::Yellow));
+        assert_eq!(parse_env_color("orange").unwrap(), Some(Color::Rgb(255, 165, 0)));
+        assert_eq!(parse_env_color("#ff2244").unwrap(), Some(Color::Rgb(0xff, 0x22, 0x44)));
+        assert_eq!(parse_env_color("none").unwrap(), None);
+        assert_eq!(parse_env_color("off").unwrap(), None);
+        assert_eq!(parse_env_color("").unwrap(), None);
+        assert!(parse_env_color("notacolor").is_err());
+        assert!(parse_env_color("#123").is_err());
+
+        let parsed = CliArgs::try_parse_from(["frog", "--color", "red"]).expect("parse --color");
+        assert_eq!(parsed.color.as_deref(), Some("red"));
+
+        let cfg: ConfigFile = serde_yaml::from_str(
+            "ui:\n  color: yellow\nconnections:\n  - name: prod\n    host: db1\n    port: 1521\n    service: ORCL\n    user: scott\n    color: red\n",
+        )
+        .expect("parse yaml");
+        assert_eq!(cfg.ui.and_then(|u| u.color).as_deref(), Some("yellow"));
+        assert_eq!(
+            cfg.connections.unwrap()[0].color.as_deref(),
+            Some("red")
+        );
     }
 }

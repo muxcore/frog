@@ -9,7 +9,31 @@ use crate::tui::perf_view::PerfPane;
 use ratatui::{prelude::*, widgets::*};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+/// Pick a readable foreground (`Black` or `White`) for a given background color.
+pub fn contrasting_fg(bg: Color) -> Color {
+    match bg {
+        Color::Yellow
+        | Color::LightYellow
+        | Color::Green
+        | Color::LightGreen
+        | Color::Cyan
+        | Color::LightCyan
+        | Color::White
+        | Color::Gray => Color::Black,
+        Color::Rgb(r, g, b) => {
+            let luma = (r as u32 * 299 + g as u32 * 587 + b as u32 * 114) / 1000;
+            if luma >= 140 {
+                Color::Black
+            } else {
+                Color::White
+            }
+        }
+        _ => Color::White,
+    }
+}
+
 pub fn render_tabs(sessions: &[Session], active_idx: usize, f: &mut Frame, area: Rect) {
+    let active_env_color = sessions.get(active_idx).and_then(|s| s.env_color);
     let titles: Vec<Line> = sessions
         .iter()
         .enumerate()
@@ -33,19 +57,23 @@ pub fn render_tabs(sessions: &[Session], active_idx: usize, f: &mut Frame, area:
             // Unsaved file work gets a `*` so a dirty tab is visible even
             // when the editor itself is scrolled away.
             let dirty_mark = if s.editor.dirty { " *" } else { "" };
-            Line::from(vec![
-                Span::styled(format!(" {} ", icon), Style::default().fg(color)),
-                Span::styled(format!("{}: {}{}", s.id, s.name, dirty_mark), style),
-                Span::raw("  "),
-            ])
+            let mut spans = Vec::with_capacity(4);
+            if let Some(ec) = s.env_color {
+                spans.push(Span::styled("▊", Style::default().fg(ec)));
+            }
+            spans.push(Span::styled(format!(" {} ", icon), Style::default().fg(color)));
+            spans.push(Span::styled(format!("{}: {}{}", s.id, s.name, dirty_mark), style));
+            spans.push(Span::raw("  "));
+            Line::from(spans)
         })
         .collect();
 
+    let border_color = active_env_color.unwrap_or(Color::DarkGray);
     let tabs = Tabs::new(titles)
         .block(
             Block::default()
                 .borders(Borders::BOTTOM)
-                .border_style(Style::default().fg(Color::DarkGray)),
+                .border_style(Style::default().fg(border_color)),
         )
         .highlight_style(Style::default().fg(Color::Cyan))
         .select(active_idx);
@@ -86,6 +114,50 @@ pub fn render_command_bar(
         ));
     }
 
+    let bar =
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(Color::Cyan).fg(Color::Black));
+    f.render_widget(bar, area);
+}
+
+/// Emacs/mg-style kill-buffer confirmation prompt (`Ctrl+X k` on a modified buffer).
+pub fn render_kill_confirm_bar(buffer_name: &str, f: &mut Frame, area: Rect) {
+    let prompt = Span::styled(
+        format!(
+            " Save '{}' before killing buffer? [y]es · [n]o · [c]ancel (Esc/Ctrl+G) ",
+            buffer_name
+        ),
+        Style::default()
+            .fg(Color::Black)
+            .bg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
+    );
+    let bar = Paragraph::new(Line::from(vec![prompt]))
+        .style(Style::default().bg(Color::Yellow).fg(Color::Black));
+    f.render_widget(bar, area);
+}
+
+/// Emacs/mg-style minibuffer file prompt (`Find file: ` / `Write file: `).
+pub fn render_file_prompt_bar(
+    label: &str,
+    input: &str,
+    error: Option<&str>,
+    f: &mut Frame,
+    area: Rect,
+) {
+    let prompt = Span::styled(
+        label.to_string(),
+        Style::default()
+            .fg(Color::Black)
+            .bg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    );
+    let mut spans = vec![prompt, Span::raw(input.to_string())];
+    if let Some(err) = error {
+        spans.push(Span::styled(
+            format!("  ⚠ {}", err),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ));
+    }
     let bar =
         Paragraph::new(Line::from(spans)).style(Style::default().bg(Color::Cyan).fg(Color::Black));
     f.render_widget(bar, area);
@@ -456,6 +528,7 @@ pub fn render_status_bar(
         "Focus: DDL".to_string()
     } else {
         match active_window {
+            ActiveWindow::Editor if session.dired.is_some() => "Focus: DIRED".to_string(),
             ActiveWindow::Editor => "Focus: EDITOR".to_string(),
             ActiveWindow::Results => "Focus: RESULTS".to_string(),
             ActiveWindow::Sidebar => "Focus: SIDEBAR".to_string(),
@@ -559,14 +632,20 @@ pub fn render_status_bar(
         " | Tab: Focus | Ctrl+S: Search | F2: Sessions | F4: DDL | F6: Perf | F12: Explorer | Ctrl+C: Copy | Ctrl+V: Paste | Alt+T: Transpose | Alt+D: Differences"
     };
 
+    let mode_style = if let Some(ec) = session.env_color {
+        Style::default()
+            .bg(ec)
+            .fg(contrasting_fg(ec))
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+            .bg(Color::Blue)
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD)
+    };
+
     let status_text = Line::from(vec![
-        Span::styled(
-            mode_str,
-            Style::default()
-                .bg(Color::Blue)
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        ),
+        Span::styled(mode_str, mode_style),
         Span::styled(conn_status, conn_style),
         exec_part,
         Span::styled(error_part, Style::default().fg(Color::Red)),
@@ -2736,9 +2815,12 @@ fn help_lines() -> Vec<Line<'static>> {
             " ─ Files ─ ",
             Style::default().fg(Color::Cyan),
         )),
-        Line::from("  Ctrl+X Ctrl+F       Open file into editor (command bar `e <path>`)"),
-        Line::from("  Ctrl+X Ctrl+S       Save file (`w [<path>]`; prompts for a path when untitled)"),
-        Line::from("  Ctrl+X Ctrl+W       Save as (`w <path>` prefilled with current path)"),
+        Line::from("  Ctrl+X Ctrl+F       Find file (Enter on a directory opens dired; synced with save dir)"),
+        Line::from("  Ctrl+X d            Browse directory in editor pane (mg-style dired; also `:dired [path]`)"),
+        Line::from("    in dired: n/p/↑↓ move · Enter/f open file or dir · ^/Bksp parent · g refresh · . hidden · q/Esc close"),
+        Line::from("  Ctrl+X Ctrl+S       Save file (`Write file:` prompt when untitled)"),
+        Line::from("  Ctrl+X Ctrl+W       Write file as (prefilled with current file/directory)"),
+        Line::from("  Ctrl+X k            Kill open file & buffer (prompts to save if modified)"),
         Line::from("  Ctrl+X Ctrl+N       New scratch buffer (confirm-discard when dirty)"),
         Line::from("  Ctrl+Q (2x)         Quit (second press discards unsaved files)"),
         Line::from(""),
@@ -2779,6 +2861,7 @@ fn help_lines() -> Vec<Line<'static>> {
         )),
         Line::from("  Ctrl+O              Open connection dialog (Type/Host/Port/Service|DB/User/Password)"),
         Line::from("    in dialog: Tab/Up/Down fields · Alt+N/P cycle config.yml saved connections · -c/--connection NAME picks one"),
+        Line::from("    Environment color: FROG_COLOR=red|green|blue|yellow|cyan|magenta|orange|#RRGGBB (in .env, --color, config.yml, or `:color <name>`)"),
         Line::from("    Postgres TLS: PGSSLMODE=require (FROG_SSLMODE alias; disable|prefer|allow|require|verify-ca|verify-full)"),
         tls_help_line(),
         Line::from("  F1                  This help screen"),
