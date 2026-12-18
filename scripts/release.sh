@@ -8,7 +8,8 @@
 # Flow (for every arch in $FROG_ARCHES, default "x86_64 aarch64"):
 #   1. scripts/build-old-glibc.sh <arch> -> dist/frog-<arch>
 #   2. gzip -kf dist/frog-<arch>          -> dist/frog-<arch>.gz
-#   3. gh release create <tag>             -> new GitHub release with all .gz assets,
+#      zip  -j  dist/frog-<arch>.zip      -> frog-<arch> + keybindings.yml
+#   3. gh release create <tag>             -> new GitHub release with .zip & .gz assets,
 #      or gh release upload --clobber when the release already exists
 #      ("refresh" with the newly built binaries).
 #
@@ -68,6 +69,8 @@ for ARCH in $ARCHES; do
 
     BINARY="${REPO_DIR}/dist/frog-${ARCH}"
     GZBINARY="${BINARY}.gz"
+    ZIPBUNDLE="${BINARY}.zip"
+    KEYBINDINGS="${REPO_DIR}/keybindings.yml"
 
     echo "==> [${ARCH}] Step 1/3: building old-glibc binary..."
     "${SCRIPT_DIR}/build-old-glibc.sh" "$ARCH"
@@ -77,9 +80,24 @@ for ARCH in $ARCHES; do
         exit 1
     fi
 
-    echo "==> [${ARCH}] Step 2/3: gzipping binary..."
+    echo "==> [${ARCH}] Step 2/3: packaging binary (.gz + .zip with keybindings.yml)..."
     gzip -kf "$BINARY"
-    ls -lh "$BINARY" "$GZBINARY"
+    rm -f "$ZIPBUNDLE"
+    if command -v zip >/dev/null 2>&1; then
+        zip -j "$ZIPBUNDLE" "$BINARY" "$KEYBINDINGS" >/dev/null
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 - "$ZIPBUNDLE" "$BINARY" "$KEYBINDINGS" <<'PY'
+import os, sys, zipfile
+out, *files = sys.argv[1:]
+with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    for f in files:
+        zf.write(f, arcname=os.path.basename(f))
+PY
+    else
+        echo "error: zip or python3 is required to build $ZIPBUNDLE" >&2
+        exit 1
+    fi
+    ls -lh "$BINARY" "$GZBINARY" "$ZIPBUNDLE"
     MAXGLIBC="$(objdump -T "$BINARY" 2>/dev/null | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1 || true)"
     if [ -n "$MAXGLIBC" ]; then
         echo "Max GLIBC symbol version required (${ARCH}): ${MAXGLIBC}"
@@ -87,7 +105,7 @@ for ARCH in $ARCHES; do
         echo "Note: host objdump cannot inspect the ${ARCH} binary (foreign arch); the container already verified it."
     fi
 
-    ASSETS+=("$GZBINARY")
+    ASSETS+=("$ZIPBUNDLE" "$GZBINARY")
 done
 
 if [ "${#ASSETS[@]}" -eq 0 ]; then
@@ -106,6 +124,7 @@ fi
 {
     echo ""
     echo "Binaries: old-glibc (Ubuntu 20.04, glibc <= 2.34) builds for: ${ARCHES}."
+    echo "Each \`.zip\` bundle includes \`frog-<arch>\` and the default \`keybindings.yml\` template (copy to \`~/.config/frog/keybindings.yml\` or pass \`--keybindings\`)."
     echo "Each target server still needs its matching-arch Oracle Instant Client + libgcc."
 } >> "$NOTES_FILE"
 

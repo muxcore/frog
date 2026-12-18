@@ -519,6 +519,8 @@ impl PgConnection {
         cfg.keepalives(true);
         cfg.keepalives_idle(std::time::Duration::from_secs(30));
         cfg.keepalives_interval(std::time::Duration::from_secs(10));
+        #[cfg(target_os = "linux")]
+        cfg.tcp_user_timeout(std::time::Duration::from_secs(30));
         let mode = match sslmode_override.map(str::trim).filter(|s| !s.is_empty()) {
             Some(m) => validate_pg_sslmode(&m.to_ascii_lowercase())?,
             None => pg_sslmode()?,
@@ -693,14 +695,12 @@ impl PgConnection {
             .client
             .lock()
             .map_err(|e| anyhow::anyhow!("connection locked: {}", e))?;
-        let stmt = client
-            .prepare(
+        let rows = client
+            .query_typed(
                 "SELECT LEFT(COALESCE(query, ''), 2000), octet_length(COALESCE(query, ''))::bigint \
                  FROM pg_stat_activity WHERE pid = $1",
+                &[(&pid, postgres::types::Type::INT4)],
             )
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
-        let rows = client
-            .query(&stmt, &[&pid])
             .map_err(|e| anyhow::anyhow!("{}", e))?;
         match rows.into_iter().next() {
             Some(row) => {
@@ -735,11 +735,14 @@ impl PgConnection {
             .client
             .lock()
             .map_err(|e| anyhow::anyhow!("connection locked: {}", e))?;
-        let stmt = client
-            .prepare("SELECT LEFT(COALESCE(query, ''), $2) FROM pg_stat_activity WHERE pid = $1")
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
         let rows = client
-            .query(&stmt, &[&pid, &cap])
+            .query_typed(
+                "SELECT LEFT(COALESCE(query, ''), $2) FROM pg_stat_activity WHERE pid = $1",
+                &[
+                    (&pid, postgres::types::Type::INT4),
+                    (&cap, postgres::types::Type::INT4),
+                ],
+            )
             .map_err(|e| anyhow::anyhow!("{}", e))?;
         match rows.into_iter().next() {
             Some(row) => {
@@ -775,15 +778,13 @@ impl PgConnection {
             .client
             .lock()
             .map_err(|e| anyhow::anyhow!("connection locked: {}", e))?;
-        let stmt = client
-            .prepare(
+        let rows = client
+            .query_typed(
                 "SELECT nspname FROM pg_namespace \
                  WHERE nspname NOT LIKE 'pg\\_%' AND nspname <> 'information_schema' \
                  ORDER BY CASE WHEN nspname = 'public' THEN 0 ELSE 1 END, nspname LIMIT 500",
+                &[],
             )
-            .map_err(|e| anyhow::anyhow!("{}", verbose_pg_error(&e)))?;
-        let rows = client
-            .query(&stmt, &[])
             .map_err(|e| anyhow::anyhow!("{}", verbose_pg_error(&e)))?;
         let mut out = Vec::new();
         for row in rows {
@@ -804,18 +805,16 @@ impl PgConnection {
         // matviews, foreign tables, indexes, sequences). relkinds:
         // r/p = table, v = view, m = matview, f = foreign, i = index,
         // S = sequence.
-        let stmt = client
-            .prepare(
+        let rows = client
+            .query_typed(
                 "SELECT CASE c.relkind WHEN 'v' THEN 'VIEWS' WHEN 'm' THEN 'MVIEWS' \
                  WHEN 'f' THEN 'FOREIGN' WHEN 'i' THEN 'INDEXES' \
                  WHEN 'S' THEN 'SEQUENCES' ELSE 'TABLES' END, COUNT(*) \
                  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
                  WHERE n.nspname = $1 AND c.relkind IN ('r','p','v','m','f','i','S') \
                  GROUP BY 1",
+                &[(&schema, postgres::types::Type::TEXT)],
             )
-            .map_err(|e| anyhow::anyhow!("{}", verbose_pg_error(&e)))?;
-        let rows = client
-            .query(&stmt, &[&schema])
             .map_err(|e| anyhow::anyhow!("{}", verbose_pg_error(&e)))?;
         let mut out = Vec::new();
         for row in rows {
@@ -826,15 +825,13 @@ impl PgConnection {
             }
         }
         // Routine folders from information_schema (only visible ones).
-        let stmt = client
-            .prepare(
+        let rows = client
+            .query_typed(
                 "SELECT CASE WHEN routine_type = 'PROCEDURE' THEN 'PROCEDURES' \
                  ELSE 'FUNCTIONS' END, COUNT(*) \
                  FROM information_schema.routines WHERE routine_schema = $1 GROUP BY 1",
+                &[(&schema, postgres::types::Type::TEXT)],
             )
-            .map_err(|e| anyhow::anyhow!("{}", verbose_pg_error(&e)))?;
-        let rows = client
-            .query(&stmt, &[&schema])
             .map_err(|e| anyhow::anyhow!("{}", verbose_pg_error(&e)))?;
         for row in rows {
             let g: String = row.try_get(0).unwrap_or_default();
@@ -1675,8 +1672,8 @@ impl PgConnection {
 
         let mut snap = PerfSnapshot::default();
 
-        let act_stmt = client
-            .prepare(
+        if let Some(row) = client
+            .query_typed(
                 "SELECT
                    COUNT(*)::bigint,
                    COUNT(*) FILTER (WHERE state = 'active')::bigint,
@@ -1687,10 +1684,8 @@ impl PgConnection {
                  FROM pg_stat_activity
                  WHERE datname = current_database()
                    AND pid <> pg_backend_pid()",
+                &[],
             )
-            .map_err(|e| anyhow::anyhow!("{}", verbose_pg_error(&e)))?;
-        if let Some(row) = client
-            .query(&act_stmt, &[])
             .map_err(|e| anyhow::anyhow!("{}", verbose_pg_error(&e)))?
             .into_iter()
             .next()
@@ -1703,40 +1698,38 @@ impl PgConnection {
         }
 
         if snap.blocked_sessions > 0 {
-            if let Ok(bstmt) = client.prepare(
+            if let Ok(brows) = client.query_typed(
                 "SELECT COUNT(DISTINCT bp.pid)::bigint \
                  FROM pg_stat_activity w \
                  CROSS JOIN LATERAL unnest(pg_blocking_pids(w.pid)) AS bp(pid) \
                  WHERE w.datname = current_database()",
+                &[],
             ) {
-                if let Ok(brows) = client.query(&bstmt, &[]) {
-                    if let Some(r) = brows.into_iter().next() {
-                        snap.blocking_sessions = r.try_get::<_, i64>(0).unwrap_or(0).max(0) as u64;
-                    }
+                if let Some(r) = brows.into_iter().next() {
+                    snap.blocking_sessions = r.try_get::<_, i64>(0).unwrap_or(0).max(0) as u64;
                 }
             }
         }
 
-        if let Ok(wstmt) = client.prepare(
+        if let Ok(wrows) = client.query_typed(
             "SELECT COALESCE(wait_event_type, 'CPU'), COUNT(*)::bigint \
              FROM pg_stat_activity \
              WHERE datname = current_database() \
                AND pid <> pg_backend_pid() \
                AND state = 'active' \
              GROUP BY 1 ORDER BY 2 DESC",
+            &[],
         ) {
-            if let Ok(wrows) = client.query(&wstmt, &[]) {
-                for r in wrows {
-                    let cls: String = r.try_get(0).unwrap_or_default();
-                    let cnt: i64 = r.try_get(1).unwrap_or(0);
-                    if !cls.is_empty() && cnt > 0 {
-                        snap.wait_breakdown.push((cls, cnt as u64));
-                    }
+            for r in wrows {
+                let cls: String = r.try_get(0).unwrap_or_default();
+                let cnt: i64 = r.try_get(1).unwrap_or(0);
+                if !cls.is_empty() && cnt > 0 {
+                    snap.wait_breakdown.push((cls, cnt as u64));
                 }
             }
         }
 
-        if let Ok(dstmt) = client.prepare(
+        if let Ok(drows) = client.query_typed(
             "SELECT
                ROUND(COALESCE(blks_hit::numeric * 100.0 / NULLIF(blks_hit + blks_read, 0), 100.0), 1)::text,
                ROUND(pg_database_size(current_database())::numeric / 1048576.0, 1)::text,
@@ -1745,8 +1738,8 @@ impl PgConnection {
                  FROM pg_settings WHERE name = 'shared_buffers'), '?')
              FROM pg_stat_database
              WHERE datname = current_database()",
+            &[],
         ) {
-            if let Ok(drows) = client.query(&dstmt, &[]) {
                 if let Some(r) = drows.into_iter().next() {
                     let hit_s: String = r.try_get(0).unwrap_or_default();
                     let db_mb_s: String = r.try_get(1).unwrap_or_default();
@@ -1758,7 +1751,6 @@ impl PgConnection {
                         Some(mb) => format!("shared_buffers {} · DB {:.0}M", shbuf, mb),
                         None => format!("shared_buffers {}", shbuf),
                     };
-                }
             }
         }
 
@@ -2038,7 +2030,12 @@ pub(crate) fn pg_preview_select(
         .map(|c| {
             let q = pg_quote_ident(&c.name);
             let t = c.data_type.to_ascii_uppercase();
-            if t.contains("TEXT") || t.contains("JSON") || t.contains("XML") {
+            if t.contains("TEXT")
+                || t.contains("JSON")
+                || t.contains("XML")
+                || t.contains("BYTEA")
+                || t.contains("CHARACTER VARYING")
+            {
                 format!("LEFT({}::text, 1000) AS {}", q, q)
             } else {
                 q

@@ -266,10 +266,15 @@ Inside the dialog: the first row selects the backend (`Type: oracle/postgres` �
 | `F5` / `Ctrl+R` | Run every statement as a script |
 | `↑`/`↓`/`←`/`→`, `Home`/`End`, `PgUp`/`PgDn` | Move the cursor (`PgUp`/`PgDn` jump 10 lines) |
 | `Ctrl+A` / `Ctrl+E` | Start / end of line (same as `Home` / `End`) |
+| `Ctrl+Home` / `Ctrl+End` | Start / end of file (`Alt+<` / `Alt+>` also work) |
 | `Ctrl+Left` / `Ctrl+Right` | Jump one word left / right (`Alt+B` / `Alt+F` also work) |
-| `Ctrl+K` / `Ctrl+U` | Kill to end of line / delete to start of line |
+| `Ctrl+X Space` / `Ctrl+X m` | Toggle Emacs mark; move cursor to extend region (`Shift+` motions also select) |
+| `Alt+W` / `Ctrl+G` | Copy active region & clear mark / cancel mark (`Backspace`, `Delete`, or typing replaces it) |
+| `Ctrl+K` / `Ctrl+U` | Kill to end of line (copied to clipboard; consecutive kills append) / clear line |
+| `Alt+K` / `Alt+Backspace` | Kill word forward / backward (`Ctrl+Delete`, `Alt+Delete`, `Ctrl+Backspace` also work) |
 | `Delete` / `Backspace` | Delete a character |
-| `Alt+Z` / `Alt+Shift+Z` | Undo / redo |
+| `Alt+Z` / `Ctrl+/` / `Ctrl+_` / `Ctrl+X u` | Undo (`Ctrl+G` right after undo reverses direction so the next undo redoes) |
+| `Alt+Shift+Z` / `Ctrl+?` / `Ctrl+Alt+_` / `Ctrl+X U` | Redo |
 | `Ctrl+Space` (`Ctrl+.` also accepted) | SQL completion popup: `↑`/`↓`/`PgUp`/`PgDn` select, `Enter`/`Tab` insert, `Esc` close |
 | `F3` | SQL history (`↑`/`↓`/`k`/`j`/`PgUp`/`PgDn`/`Home`/`End` pick, `Enter` loads, `Esc`/`q` closes) |
 | `F4` | Object DDL at the cursor (see F4 below) |

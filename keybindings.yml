@@ -1,0 +1,173 @@
+# frog — Custom Keybindings Configuration
+# ========================================
+# Copy this file to:
+#   Linux/macOS: ~/.config/frog/keybindings.yml  (or .yaml)
+#   Windows:     %APPDATA%\frog\keybindings.yml
+#
+# Or point frog at any file with:
+#   frog --keybindings /path/to/keybindings.yml
+#   FROG_KEYBINDINGS=/path/to/keybindings.yml frog
+#
+# Syntax
+# ------
+# - Every action accepts either a single key string ("Ctrl+Q") or a YAML list
+#   (["Ctrl+A", "Home"]).
+# - To disable an action completely, set it to [] or "none".
+# - Omitted actions keep their built-in defaults.
+# - Invalid keys or unknown action names print a warning to stderr and leave
+#   the built-in default in place.
+#
+# Key names (case-insensitive, combined with '+')
+# -----------------------------------------------
+# - Modifiers: Ctrl (Control/C), Alt (Meta/Opt/M), Shift (S)
+# - Letters & digits: A-Z, 0-9 (note: bare "u" vs "Shift+U" are distinct)
+# - Punctuation: <, >, /, _, ?, :, ;, @, ., +, etc.
+# - Special keys: Space, Enter, Tab, BackTab, Backspace, Delete, Insert, Esc,
+#                 Home, End, PageUp, PageDown, Left, Right, Up, Down, Null,
+#                 F1..F12
+#
+# Tips
+# ----
+# - Precedence: global > ctrl_x (while armed) > query > editor.
+#   If you move a binding like Ctrl+Z to editor.undo, remember to move or
+#   disable global.suspend so it doesn't intercept Ctrl+Z first.
+# - Some terminals/window managers intercept keys such as Alt+Space or
+#   Ctrl+Space; listing a fallback (e.g. Ctrl+.) avoids getting stuck over SSH.
+#
+# Below are ALL built-in defaults. Edit only what you want to change.
+
+# ── Global (active in every view, including dialogs and browsers) ─────────────
+global:
+  # Quit frog (asks twice when any tab has unsaved file changes).
+  quit: ["Ctrl+Q", "Ctrl+Shift+Q"]
+  # Suspend to shell (Unix job control; resume with `fg`).
+  suspend: ["Ctrl+Z"]
+  # Toggle mouse capture ON/OFF (OFF enables native terminal drag-copy).
+  toggle_mouse: ["Ctrl+M", "Ctrl+Shift+M", "Alt+M", "Alt+Shift+M"]
+  # Paste from OS clipboard (falls back to frog's internal copy/kill buffer).
+  paste: ["Ctrl+V", "Ctrl+Shift+V", "Shift+Insert", "Insert"]
+  # Start Emacs-style incremental search (I-search) in the current view.
+  search: ["Ctrl+S"]
+
+# ── Query view & navigation (editor, results, sidebar) ────────────────────────
+query:
+  # Open the tmux-style command bar (full-width '：' is also accepted for ':').
+  command_bar: ["Ctrl+:", "Ctrl+;"]
+  # Open a new session tab / close the active tab (confirms if SQL/dirty).
+  new_tab: ["Ctrl+T"]
+  close_tab: ["Ctrl+W"]
+  # Switch tabs. (When the SQL editor is focused, editor.word_left/right win
+  # over next_tab/prev_tab if they share Ctrl+Left / Ctrl+Right.)
+  next_tab: ["Alt+Right", "Ctrl+Right"]
+  prev_tab: ["Alt+Left", "Ctrl+Left"]
+  # Open the connection picker dialog.
+  connect_dialog: ["Ctrl+O"]
+  # Cancel a running query/page fetch; otherwise copy the focused pane/selection.
+  copy_or_cancel: ["Ctrl+C"]
+  # Show or hide the right sidebar.
+  toggle_sidebar: ["Ctrl+B"]
+  # Maximize/restore the currently focused pane.
+  maximize_pane: ["F11"]
+  # Contextual copy: selection if active, else SQL statement / full result table.
+  copy_focused: ["Ctrl+Y"]
+  # Copy the SQL statement under the cursor (never includes line numbers).
+  copy_sql: ["Alt+Y"]
+  # Resize the SQL editor height.
+  grow_editor: ["Alt+Up"]
+  shrink_editor: ["Alt+Down"]
+  # Fetch the next page of results (also triggered when scrolling to the bottom).
+  next_page: ["Ctrl+F"]
+  # Cycle result format: Table -> Markdown -> ASCII.
+  cycle_format: ["Ctrl+D"]
+  # Transpose result rows and columns (Excel-style).
+  toggle_transpose: ["Alt+T"]
+  # In transposed view, show only columns whose values differ across rows.
+  toggle_differences: ["Alt+D"]
+  # Cycle focus between Editor -> Results -> Sidebar.
+  next_pane: ["Tab"]
+  prev_pane: ["Shift+BackTab"]
+  # Execute the SQL statement under the cursor.
+  execute_statement: ["Ctrl+Enter", "Alt+Enter", "Ctrl+J", "F8", "F9"]
+  # Execute every statement in the editor as a script.
+  execute_script: ["F5", "Ctrl+R"]
+  # Open fullscreen views.
+  help: ["F1"]
+  session_view: ["F2"]
+  history: ["F3"]
+  describe_object: ["F4"]
+  performance: ["F6"]
+  db_explorer: ["F12"]
+  # Arm the Emacs-style two-key file/buffer prefix (see `ctrl_x` section below).
+  ctrl_x_prefix: ["Ctrl+X"]
+
+# ── Ctrl+X prefix (second key pressed after query.ctrl_x_prefix) ──────────────
+ctrl_x:
+  # Open a file (Enter on a directory opens dired).
+  find_file: ["Ctrl+F"]
+  # Open mg-style directory browser (dired) inside the editor pane.
+  dired: ["d", "Ctrl+D"]
+  # Kill the open file & clear buffer (prompts to save if modified).
+  kill_buffer: ["k", "Shift+K", "Ctrl+K"]
+  # Save current file (prompts for path when untitled).
+  save_file: ["Ctrl+S"]
+  # Save current file under a new path.
+  save_file_as: ["Ctrl+W"]
+  # Create a new scratch buffer (confirms discard when dirty).
+  new_file: ["Ctrl+N"]
+  # Emacs undo (respects Ctrl+G undo-direction reversal) / explicit redo.
+  undo: ["u", "Ctrl+U"]
+  redo: ["Shift+U", "Ctrl+Shift+U"]
+  # Toggle the persistent Emacs mark (move cursor to extend region).
+  toggle_mark: ["Space", "m", "Shift+M"]
+  # Quit frog (guarded if dirty).
+  quit: ["Ctrl+C", "Ctrl+Q"]
+  # Cancel the armed Ctrl+X prefix.
+  cancel: ["Ctrl+G", "Esc"]
+
+# ── SQL Editor (active when the SQL editor pane has focus) ────────────────────
+editor:
+  # Open the SQL completion popup.
+  complete: ["Ctrl+Space", "Ctrl+@", "Ctrl+.", "Ctrl+Null", "Null"]
+  # Cursor movement: line & file bounds.
+  line_start: ["Ctrl+A", "Home"]
+  line_end: ["Ctrl+E", "End"]
+  file_start: ["Ctrl+Home", "Alt+<"]
+  file_end: ["Ctrl+End", "Alt+>"]
+  # Cursor movement: word jumps.
+  word_left: ["Alt+B", "Ctrl+Left"]
+  word_right: ["Alt+F", "Ctrl+Right"]
+  # Extend selection while moving.
+  select_left: ["Shift+Left"]
+  select_right: ["Shift+Right"]
+  select_up: ["Shift+Up"]
+  select_down: ["Shift+Down"]
+  select_word_left: ["Ctrl+Shift+Left"]
+  select_word_right: ["Ctrl+Shift+Right"]
+  select_line_start: ["Shift+Home"]
+  select_line_end: ["Shift+End"]
+  select_file_start: ["Ctrl+Shift+Home"]
+  select_file_end: ["Ctrl+Shift+End"]
+  select_page_up: ["Shift+PageUp"]
+  select_page_down: ["Shift+PageDown"]
+  # Emacs undo (press Ctrl+G right after undo to reverse direction and redo).
+  undo: ["Ctrl+/", "Ctrl+_"]
+  # Direct undo (always undoes, never reversed by Ctrl+G).
+  undo_direct: ["Alt+Z"]
+  # Redo the last undone edit.
+  redo: ["Alt+Shift+Z", "Ctrl+?", "Ctrl+Alt+_"]
+  # Copy the active region to clipboard/copy buffer and clear the mark.
+  copy_region: ["Alt+W"]
+  # Clear active mark/selection, or reverse undo direction right after undo.
+  cancel_mark: ["Ctrl+G"]
+  # Emacs kills (saved to clipboard/copy buffer; consecutive kills accumulate).
+  kill_line: ["Ctrl+K"]
+  kill_word_forward: ["Alt+K", "Ctrl+Delete", "Alt+Delete"]
+  kill_word_backward: ["Alt+Backspace", "Ctrl+Backspace"]
+  # Clear the entire current line (without overwriting clipboard).
+  clear_line: ["Ctrl+U"]
+  # Delete character (or delete active selection if one is set).
+  delete_char: ["Delete", "Shift+Delete"]
+  backspace: ["Backspace", "Shift+Backspace"]
+  # Jump 10 lines up / down.
+  page_up: ["PageUp"]
+  page_down: ["PageDown"]

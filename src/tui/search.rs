@@ -122,6 +122,12 @@ pub fn line_matches(haystack: &str, query: &str) -> bool {
     }
     if is_case_sensitive(query) {
         haystack.contains(query)
+    } else if haystack.is_ascii() && query.is_ascii() {
+        let nb = query.as_bytes();
+        haystack
+            .as_bytes()
+            .windows(nb.len())
+            .any(|w| w.eq_ignore_ascii_case(nb))
     } else {
         haystack.to_lowercase().contains(&query.to_lowercase())
     }
@@ -142,6 +148,21 @@ pub fn find_substring_indices(hay: &str, needle: &str) -> Vec<(usize, usize)> {
         hay.match_indices(needle)
             .map(|(off, m)| (off, m.len()))
             .collect()
+    } else if hay.is_ascii() && needle.is_ascii() {
+        let hb = hay.as_bytes();
+        let nb = needle.as_bytes();
+        let nlen = nb.len();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i + nlen <= hb.len() {
+            if hb[i..i + nlen].eq_ignore_ascii_case(nb) {
+                out.push((i, nlen));
+                i += nlen;
+            } else {
+                i += 1;
+            }
+        }
+        out
     } else {
         let hay_lower = hay.to_lowercase();
         let needle_lower = needle.to_lowercase();

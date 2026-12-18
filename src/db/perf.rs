@@ -38,6 +38,14 @@ pub struct PerfSnapshot {
     pub mem_detail: String,
     /// Active sessions grouped by wait class (`CPU`, `User I/O`, `Lock`, ...).
     pub wait_breakdown: Vec<(String, u64)>,
+    /// Cumulative physical read bytes counter (used for delta-based live speed).
+    pub io_read_bytes_total: Option<u64>,
+    /// Cumulative physical write bytes counter (used for delta-based live speed).
+    pub io_write_bytes_total: Option<u64>,
+    /// Live physical read speed in bytes/sec (from `V$SYSMETRIC` or counter delta).
+    pub io_read_bytes_per_sec: Option<f64>,
+    /// Live physical write speed in bytes/sec (from `V$SYSMETRIC` or counter delta).
+    pub io_write_bytes_per_sec: Option<f64>,
     pub elapsed_ms: u64,
 }
 
@@ -47,10 +55,18 @@ pub struct PerfHistory {
     pub active_series: VecDeque<u64>,
     pub blocked_series: VecDeque<u64>,
     pub cpu_wait_series: VecDeque<u64>,
+    /// Combined read + write throughput in KB/s for the Disk I/O sparkline.
+    pub io_total_kbps_series: VecDeque<u64>,
+    /// Previous cumulative I/O counter sample `(timestamp, read_bytes, write_bytes)`.
+    pub last_io_sample: Option<(std::time::Instant, Option<u64>, Option<u64>)>,
 }
 
 impl PerfHistory {
-    pub fn record(&mut self, snap: &PerfSnapshot) {
+    pub fn record(&mut self, snap: &mut PerfSnapshot) {
+        self.record_at(snap, std::time::Instant::now());
+    }
+
+    pub fn record_at(&mut self, snap: &mut PerfSnapshot, now: std::time::Instant) {
         Self::push_capped(&mut self.active_series, snap.active_sessions);
         Self::push_capped(&mut self.blocked_series, snap.blocked_sessions);
         let cpu_count = snap
@@ -60,6 +76,34 @@ impl PerfHistory {
             .map(|(_, v)| *v)
             .unwrap_or(snap.active_sessions);
         Self::push_capped(&mut self.cpu_wait_series, cpu_count);
+
+        // Compute live read/write speeds from consecutive cumulative byte counters
+        // when available (gives exact throughput over the refresh interval).
+        if let Some((prev_t, prev_r, prev_w)) = self.last_io_sample {
+            let dt = now.saturating_duration_since(prev_t).as_secs_f64();
+            if dt >= 0.2 {
+                if let (Some(curr), Some(prev)) = (snap.io_read_bytes_total, prev_r) {
+                    if curr >= prev {
+                        snap.io_read_bytes_per_sec = Some((curr - prev) as f64 / dt);
+                    }
+                }
+                if let (Some(curr), Some(prev)) = (snap.io_write_bytes_total, prev_w) {
+                    if curr >= prev {
+                        snap.io_write_bytes_per_sec = Some((curr - prev) as f64 / dt);
+                    }
+                }
+            }
+        }
+        if snap.io_read_bytes_total.is_some() || snap.io_write_bytes_total.is_some() {
+            self.last_io_sample = Some((now, snap.io_read_bytes_total, snap.io_write_bytes_total));
+        }
+
+        if snap.io_read_bytes_per_sec.is_some() || snap.io_write_bytes_per_sec.is_some() {
+            let total_bps = snap.io_read_bytes_per_sec.unwrap_or(0.0).max(0.0)
+                + snap.io_write_bytes_per_sec.unwrap_or(0.0).max(0.0);
+            let kbps = (total_bps / 1024.0).round() as u64;
+            Self::push_capped(&mut self.io_total_kbps_series, kbps);
+        }
     }
 
     fn push_capped(buf: &mut VecDeque<u64>, val: u64) {
@@ -75,6 +119,41 @@ impl PerfHistory {
 
     pub fn blocked_slice(&self) -> Vec<u64> {
         self.blocked_series.iter().copied().collect()
+    }
+
+    pub fn io_slice(&self) -> Vec<u64> {
+        self.io_total_kbps_series.iter().copied().collect()
+    }
+}
+
+/// Format an I/O throughput rate in bytes/sec (e.g. `12.4 MB/s`, or `12.4M` in compact mode).
+pub fn format_io_rate(bytes_per_sec: f64, compact: bool) -> String {
+    let bps = if bytes_per_sec.is_finite() && bytes_per_sec > 0.0 {
+        bytes_per_sec
+    } else {
+        0.0
+    };
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    if compact {
+        if bps >= GB {
+            format!("{:.1}G/s", bps / GB)
+        } else if bps >= MB {
+            format!("{:.1}M/s", bps / MB)
+        } else if bps >= KB {
+            format!("{:.0}K/s", bps / KB)
+        } else {
+            format!("{:.0}B/s", bps)
+        }
+    } else if bps >= GB {
+        format!("{:.1} GB/s", bps / GB)
+    } else if bps >= MB {
+        format!("{:.1} MB/s", bps / MB)
+    } else if bps >= KB {
+        format!("{:.1} KB/s", bps / KB)
+    } else {
+        format!("{:.0} B/s", bps)
     }
 }
 
@@ -774,15 +853,46 @@ mod tests {
     fn perf_history_caps_at_max_samples() {
         let mut h = PerfHistory::default();
         for i in 0..80 {
-            h.record(&PerfSnapshot {
+            let mut snap = PerfSnapshot {
                 active_sessions: i,
                 blocked_sessions: i % 3,
                 ..PerfSnapshot::default()
-            });
+            };
+            h.record(&mut snap);
         }
         assert_eq!(h.active_series.len(), MAX_PERF_HISTORY);
         assert_eq!(h.active_series.front().copied(), Some(20));
         assert_eq!(h.active_series.back().copied(), Some(79));
+    }
+
+    #[test]
+    fn perf_history_computes_io_read_write_speeds_from_deltas() {
+        let mut h = PerfHistory::default();
+        let t0 = std::time::Instant::now();
+        let mut s1 = PerfSnapshot {
+            io_read_bytes_total: Some(1_000_000),
+            io_write_bytes_total: Some(500_000),
+            ..PerfSnapshot::default()
+        };
+        h.record_at(&mut s1, t0);
+        assert!(s1.io_read_bytes_per_sec.is_none());
+        assert!(s1.io_write_bytes_per_sec.is_none());
+
+        let t1 = t0 + std::time::Duration::from_secs(5);
+        let mut s2 = PerfSnapshot {
+            io_read_bytes_total: Some(1_000_000 + 5 * 2 * 1024 * 1024), // +2 MB/s
+            io_write_bytes_total: Some(500_000 + 5 * 512 * 1024),       // +512 KB/s
+            ..PerfSnapshot::default()
+        };
+        h.record_at(&mut s2, t1);
+        let r = s2.io_read_bytes_per_sec.unwrap();
+        let w = s2.io_write_bytes_per_sec.unwrap();
+        assert!((r - 2.0 * 1024.0 * 1024.0).abs() < 1.0);
+        assert!((w - 512.0 * 1024.0).abs() < 1.0);
+        assert_eq!(format_io_rate(r, false), "2.0 MB/s");
+        assert_eq!(format_io_rate(w, false), "512.0 KB/s");
+        assert_eq!(format_io_rate(r, true), "2.0M/s");
+        assert_eq!(h.io_slice(), vec![2560]);
     }
 
     #[test]

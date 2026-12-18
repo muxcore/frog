@@ -263,6 +263,12 @@ fn cell_contains(haystack: &str, query: &str, case_sensitive: bool) -> bool {
     }
     if case_sensitive {
         haystack.contains(query)
+    } else if haystack.is_ascii() && query.is_ascii() {
+        let nb = query.as_bytes();
+        haystack
+            .as_bytes()
+            .windows(nb.len())
+            .any(|w| w.eq_ignore_ascii_case(nb))
     } else {
         haystack.to_lowercase().contains(&query.to_lowercase())
     }
@@ -814,15 +820,19 @@ pub fn render_editor(
             if show_line_numbers {
                 if let Some((a, b)) = sel_span {
                     // Selected text wins over the cursor/statement tint.
+                    // Slice into at most 3 contiguous spans (no per-char allocs).
                     let sel_style = Style::default()
                         .bg(Color::Cyan)
                         .fg(Color::Black)
                         .add_modifier(Modifier::BOLD);
-                    let mut spans = vec![Span::styled(line_num_str, num_style)];
-                    for (bi, ch) in vis_slice.char_indices() {
-                        let be = bi + ch.len_utf8();
-                        let st = if bi >= a && be <= b { sel_style } else { text_style };
-                        spans.push(Span::styled(ch.to_string(), st));
+                    let mut spans = Vec::with_capacity(4);
+                    spans.push(Span::styled(line_num_str, num_style));
+                    if a > 0 {
+                        spans.push(Span::styled(vis_slice[..a].to_string(), text_style));
+                    }
+                    spans.push(Span::styled(vis_slice[a..b].to_string(), sel_style));
+                    if b < vis_slice.len() {
+                        spans.push(Span::styled(vis_slice[b..].to_string(), text_style));
                     }
                     Line::from(spans)
                 } else if let Some(hl) = search.filter(|h| !h.query.is_empty()) {
@@ -854,7 +864,21 @@ pub fn render_editor(
                 // drag-select copies clean SQL without `  12 ` prefixes.
                 // (num_style/line_num_str intentionally unused here.)
                 let _ = (&line_num_str, &num_style);
-                if let Some(hl) = search.filter(|h| !h.query.is_empty()) {
+                if let Some((a, b)) = sel_span {
+                    let sel_style = Style::default()
+                        .bg(Color::Cyan)
+                        .fg(Color::Black)
+                        .add_modifier(Modifier::BOLD);
+                    let mut spans = Vec::with_capacity(3);
+                    if a > 0 {
+                        spans.push(Span::styled(vis_slice[..a].to_string(), text_style));
+                    }
+                    spans.push(Span::styled(vis_slice[a..b].to_string(), sel_style));
+                    if b < vis_slice.len() {
+                        spans.push(Span::styled(vis_slice[b..].to_string(), text_style));
+                    }
+                    Line::from(spans)
+                } else if let Some(hl) = search.filter(|h| !h.query.is_empty()) {
                     let (match_style, current_style) = search_styles();
                     let cur = if hl.has_current && idx == hl.current_row {
                         hl.current_col.checked_sub(vb)
@@ -878,13 +902,7 @@ pub fn render_editor(
         .collect();
 
     // Horizontal scrollbar when any line is wider than the viewport.
-    let max_w = session
-        .editor
-        .lines
-        .iter()
-        .map(|l| UnicodeWidthStr::width(l.as_str()))
-        .max()
-        .unwrap_or(0);
+    let max_w = session.editor.max_line_width();
     let show_hbar = max_w > vis_width.max(1);
 
     if borderless {
@@ -1663,15 +1681,25 @@ pub fn render_table(
 /// so it is rendered as `⏎`; tabs become two spaces and other control chars
 /// are dropped. Keeps the full value (ratatui truncates to the column width)
 /// instead of breaking rows.
-pub(crate) fn clean_cell(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.replace('\r', " ").replace('\n', " ⏎ ").replace('\t', "  ").chars() {
-        if ch.is_control() {
-            continue;
-        }
-        out.push(ch);
+pub(crate) fn clean_cell_cow(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.bytes().any(|b| b < 0x20 || b == 0x7f) && !s.chars().any(|c| c.is_control()) {
+        return std::borrow::Cow::Borrowed(s);
     }
-    out
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\r' => out.push(' '),
+            '\n' => out.push_str(" ⏎ "),
+            '\t' => out.push_str("  "),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+pub(crate) fn clean_cell(s: &str) -> String {
+    clean_cell_cow(s).into_owned()
 }
 
 /// Ideal display width for every column: max of the header and a sample of
@@ -1688,7 +1716,7 @@ fn ideal_col_widths(qr: &QueryRow) -> Vec<usize> {
             let mut w = UnicodeWidthStr::width(h.as_str()).max(8);
             for row in qr.rows.iter().take(sample_rows) {
                 if let Some(cell) = row.get(i) {
-                    w = w.max(UnicodeWidthStr::width(clean_cell(cell).as_str()));
+                    w = w.max(UnicodeWidthStr::width(clean_cell_cow(cell).as_ref()));
                 }
             }
             // +2 breathing room, clamp so a single CLOB doesn't dominate.
@@ -2724,23 +2752,28 @@ fn render_plan_pane(session: &Session, focused: bool, maximized: bool, f: &mut F
         f.render_widget(p, area);
         return;
     }
-    let mut lines: Vec<Line> = Vec::with_capacity(qr.rows.len() + 1);
-    lines.push(Line::from(Span::styled(
-        hslice(&qr.columns.join(" | "), session.plan_hscroll),
-        Style::default()
-            .fg(Color::Yellow)
-            .add_modifier(Modifier::BOLD),
-    )));
-    for row in &qr.rows {
-        lines.push(Line::from(Span::raw(hslice(
+    let total_lines = 1 + qr.rows.len();
+    let view_h = area.height.saturating_sub(2) as usize;
+    let max_scroll = total_lines.saturating_sub(view_h);
+    let skip = session.plan_scroll.min(max_scroll);
+    let take = view_h.max(1);
+    let mut visible: Vec<Line> = Vec::with_capacity(take.min(total_lines.saturating_sub(skip)));
+    if skip == 0 {
+        visible.push(Line::from(Span::styled(
+            hslice(&qr.columns.join(" | "), session.plan_hscroll),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+    let row_skip = skip.saturating_sub(1);
+    let row_take = take.saturating_sub(visible.len());
+    for row in qr.rows.iter().skip(row_skip).take(row_take) {
+        visible.push(Line::from(Span::raw(hslice(
             &row.join(" | "),
             session.plan_hscroll,
         ))));
     }
-    let view_h = area.height.saturating_sub(2) as usize;
-    let max_scroll = lines.len().saturating_sub(view_h);
-    let skip = session.plan_scroll.min(max_scroll);
-    let visible: Vec<Line> = lines.into_iter().skip(skip).take(view_h.max(1)).collect();
     let p = Paragraph::new(visible)
         .style(Style::default().fg(Color::White))
         .block(block());
@@ -2846,9 +2879,14 @@ fn help_lines() -> Vec<Line<'static>> {
         Line::from("  Arrow keys          Move cursor (Shift+wheel scrolls long lines sideways)"),
         Line::from("  Home / End          Start / end of line"),
         Line::from("  Ctrl+A / Ctrl+E     Start / end of line"),
+        Line::from("  Ctrl+Home / End     Start / end of file (Alt+< / Alt+> also work)"),
         Line::from("  Ctrl+Left / Ctrl+Right  Jump one word left / right (Alt+B / Alt+F also work)"),
-        Line::from("  Alt+Z / Alt+Shift+Z  Undo / redo edit"),
-        Line::from("  Ctrl+K              Kill (delete) to end of line"),
+        Line::from("  Ctrl+X Space / m    Toggle Emacs mark (move to extend region; Shift+arrows also select)"),
+        Line::from("  Alt+W / Ctrl+G      Copy region & clear mark / cancel mark (Backspace or typing replaces it)"),
+        Line::from("  Alt+Z / Ctrl+/ / _  Undo edit (Ctrl+X u also works; Ctrl+G then undo redoes)"),
+        Line::from("  Alt+Shift+Z / Ctrl+?  Redo edit (Ctrl+Alt+_ / Ctrl+X U also work)"),
+        Line::from("  Ctrl+K              Kill to end of line (saves to clipboard; Ctrl+V pastes, consecutive kills append)"),
+        Line::from("  Alt+K / Alt+Bksp    Kill word forward / backward (Ctrl+Del / Alt+Del / Ctrl+Bksp also work)"),
         Line::from("  Ctrl+U              Delete to start of line"),
         Line::from("  Delete / Backspace  Delete character"),
         Line::from("  F3                  Open SQL history"),
@@ -2871,30 +2909,41 @@ fn help_lines() -> Vec<Line<'static>> {
         Line::from("    scroll: focus SQL/Plan then ↑↓/PgUp/PgDn · Home/End top/bottom · ←→ plan sideways · wheel scrolls pane under mouse"),
         Line::from("  F4                  Object DDL viewer — Ctrl+C/Y copy DDL · Enter/i load into editor · n new tab · r reload"),
         Line::from("  F6                  Performance & DBA dashboard — gauges/sparklines + curated DBA queries (locks, CPU, memory, waits)"),
-        Line::from("    in perf: 1-0/↑↓ pick query · Enter/R refresh · a 5s live auto-refresh · v toggle SQL · s load SQL→editor · n→new tab"),
+        Line::from("    in perf: 1-0/↑↓ pick query · Enter/R refresh · a 30s live auto-refresh · v toggle SQL · s load SQL→editor · n→new tab"),
         Line::from("  F12                 DB explorer — schema/type folders, result-style preview, DDL (F4 opens full DDL)"),
         Line::from("    panes: Tab focus (Objects/Detail) · F11 zoom · Alt+↑/↓ resize · ↑↓/PgUp/PgDn + ←→ scroll detail · Ctrl+F more rows · wheel scrolls"),
         Line::from("  Esc / q             Return to query editor"),
         Line::from("  Ctrl+Z              Suspend to shell (`fg` resumes)"),
         Line::from("  Ctrl+Q              Quit application (press twice when files are dirty)"),
         Line::from("  Ctrl+S              Incremental search (Emacs I-search) — type to find, Ctrl-S next, Ctrl-R prev, Enter/Esc done, Ctrl-G cancel"),
+        Line::from(""),
+        Line::from(Span::styled(
+            "  Custom keybindings: edit ~/.config/frog/keybindings.yml (or pass --keybindings / FROG_KEYBINDINGS; template in release zip)",
+            Style::default().fg(Color::DarkGray),
+        )),
     ]
 }
 
+fn cached_help_lines() -> &'static [Line<'static>] {
+    static CACHE: std::sync::OnceLock<Vec<Line<'static>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(help_lines).as_slice()
+}
+
 pub fn help_line_count() -> usize {
-    help_lines().len()
+    cached_help_lines().len()
 }
 
 pub fn render_help(scroll: usize, is_startup: bool, f: &mut Frame, area: Rect) {
-    let lines = help_lines();
+    let lines = cached_help_lines();
     let total = lines.len();
     let view_h = area.height.saturating_sub(2) as usize;
     let max_scroll = total.saturating_sub(view_h.max(1));
     let skip = scroll.min(max_scroll);
     let visible: Vec<Line<'static>> = lines
-        .into_iter()
+        .iter()
         .skip(skip)
         .take(view_h.max(1))
+        .cloned()
         .collect();
     let title = if is_startup {
         if max_scroll > 0 {
@@ -2932,12 +2981,12 @@ pub fn render_help(scroll: usize, is_startup: bool, f: &mut Frame, area: Rect) {
 
 /// Plain-text help lines for incremental search (exact line indices matching `render_help`).
 pub fn help_search_lines() -> Vec<String> {
-    help_lines()
-        .into_iter()
+    cached_help_lines()
+        .iter()
         .map(|l| {
             l.spans
-                .into_iter()
-                .map(|s| s.content.into_owned())
+                .iter()
+                .map(|s| s.content.as_ref())
                 .collect::<String>()
         })
         .collect()

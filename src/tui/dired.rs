@@ -177,18 +177,8 @@ impl DiredState {
             }
         }
 
-        dirs.sort_by(|a, b| {
-            a.name
-                .to_ascii_lowercase()
-                .cmp(&b.name.to_ascii_lowercase())
-                .then_with(|| a.name.cmp(&b.name))
-        });
-        files.sort_by(|a, b| {
-            a.name
-                .to_ascii_lowercase()
-                .cmp(&b.name.to_ascii_lowercase())
-                .then_with(|| a.name.cmp(&b.name))
-        });
+        dirs.sort_by_cached_key(|e| (e.name.to_ascii_lowercase(), e.name.clone()));
+        files.sort_by_cached_key(|e| (e.name.to_ascii_lowercase(), e.name.clone()));
 
         self.entries.extend(dirs);
         self.entries.extend(files);
@@ -224,12 +214,16 @@ pub fn format_size(bytes: u64) -> String {
 }
 
 fn is_sql_file(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.ends_with(".sql")
-        || lower.ends_with(".pls")
-        || lower.ends_with(".plsql")
-        || lower.ends_with(".pks")
-        || lower.ends_with(".pkb")
+    std::path::Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| {
+            e.eq_ignore_ascii_case("sql")
+                || e.eq_ignore_ascii_case("pls")
+                || e.eq_ignore_ascii_case("plsql")
+                || e.eq_ignore_ascii_case("pks")
+                || e.eq_ignore_ascii_case("pkb")
+        })
 }
 
 /// Render the mg-style dired browser inside the SQL editor pane area.

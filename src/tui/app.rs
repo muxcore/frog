@@ -1,4 +1,4 @@
-use crate::cli::Config;
+use crate::cli::{keybindings::matches_any, Config};
 use crate::db::connection::QueryRow;
 use crate::db::session_manager::{
     EditorSelection, SessionManager, SessionMode, TableSelection,
@@ -14,28 +14,57 @@ use crate::tui::widgets::*;
 use crate::db::session_manager::ConnectionDialog;
 use crossterm::{
     event::{self, Event, KeyCode, KeyModifiers, MouseEvent, MouseEventKind},
-    execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+    queue,
+    terminal::{
+        disable_raw_mode, enable_raw_mode, BeginSynchronizedUpdate, EndSynchronizedUpdate,
+        EnterAlternateScreen, LeaveAlternateScreen,
+    },
 };
 use ratatui::prelude::*;
 use ratatui::widgets::Clear;
-use std::io::{self, Stdout};
+use std::io::{self, BufWriter, Stdout, Write};
 use std::time::{Duration, Instant};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+/// Enable click/wheel (`?1000h`), button-drag (`?1002h`), and SGR coordinates
+/// (`?1006h`) without `?1003h` (any-event hover tracking), which otherwise
+/// floods SSH with ignored `MouseEventKind::Moved` events.
+fn write_enable_mouse(w: &mut impl Write) -> io::Result<()> {
+    w.write_all(b"\x1b[?1000h\x1b[?1002h\x1b[?1006h")
+}
+
+/// Disable mouse tracking modes (including `?1003l` / `?1015l` defensively).
+fn write_disable_mouse(w: &mut impl Write) -> io::Result<()> {
+    w.write_all(b"\x1b[?1015l\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l")
+}
+
+/// Whether it is safe/worth probing Kitty keyboard enhancement (`\x1b[?u\x1b[c`).
+/// Skip over SSH or known non-Kitty `$TERM` values so startup cannot stall up
+/// to 2 seconds waiting on a dropped DA1 response over a jump host.
+fn should_probe_keyboard_enhancement() -> bool {
+    if is_ssh_session() {
+        return false;
+    }
+    let term = std::env::var("TERM").unwrap_or_default();
+    !matches!(term.as_str(), "" | "dumb" | "xterm" | "vt100" | "linux")
+        && !term.starts_with("screen")
+        && !term.starts_with("mintty")
+}
 
 /// Restore terminal modes unconditionally (normal exit, early `?`, or panic).
 fn restore_terminal_state(keyboard_enhanced: bool) {
     let mut stdout = io::stdout();
     if keyboard_enhanced {
-        let _ = execute!(stdout, crossterm::event::PopKeyboardEnhancementFlags);
+        let _ = queue!(stdout, crossterm::event::PopKeyboardEnhancementFlags);
     }
-    let _ = execute!(
+    let _ = write_disable_mouse(&mut stdout);
+    let _ = queue!(
         stdout,
         LeaveAlternateScreen,
-        crossterm::event::DisableMouseCapture,
         crossterm::event::DisableBracketedPaste,
         crossterm::cursor::Show
     );
+    let _ = stdout.flush();
     let _ = disable_raw_mode();
 }
 
@@ -74,8 +103,9 @@ struct CopyOutcome {
     osc52: bool,
 }
 
-/// Max bytes offered via OSC52 (terminals cap it, often ~700KB).
-const MAX_OSC52_BYTES: usize = 500_000;
+/// Max bytes offered via OSC52 (~75 KB raw -> ~100 KB base64, within the limit
+/// accepted by xterm and most terminal multiplexers without stalling slow TTYs).
+const MAX_OSC52_BYTES: usize = 74_994;
 
 /// Apply a signed scroll delta, clamped to `max` (inclusive).
 fn scroll_by(current: usize, delta: isize, max: usize) -> usize {
@@ -553,6 +583,15 @@ pub struct App {
     /// read the *remote* clipboard — without this fallback, a table just
     /// copied could never be pasted back.
     copy_buffer: String,
+    /// True when the immediately preceding keystroke was an editor kill
+    /// (`Ctrl+K`, `Alt+K`, `Alt+Backspace`, etc.), so consecutive kills
+    /// accumulate into `copy_buffer` (Emacs kill-ring semantics).
+    last_was_kill: bool,
+    /// True when the immediately preceding editor action was an undo/redo step.
+    last_was_undo: bool,
+    /// Classic Emacs undo reversal: pressing `Ctrl+G` right after an undo flips
+    /// the direction of subsequent `Ctrl+/` / `Ctrl+_` / `Ctrl+X u` calls to redo.
+    emacs_undo_reversed: bool,
     /// Long-lived arboard handle. On X11/Wayland the clipboard content is
     /// served by a background thread owned by this instance; dropping it
     /// right after `set_text` makes the selection vanish (unless a clipboard
@@ -577,6 +616,12 @@ pub struct App {
     /// Set on terminal resize: the next frame does a full clear first so
     /// no stale cells survive (some terminals/proxies drop the diff).
     needs_clear: bool,
+    /// Set whenever UI state changed and a frame must be drawn. Prevents
+    /// unconditional 20 Hz idle redraws + cursor-escape flushes over SSH.
+    dirty: bool,
+    /// Last rendered `session_list_age_secs()` in F2 `SessionView` so the
+    /// `{}s ago` title updates once per second without 20 Hz redraws.
+    last_f2_age_secs: Option<u64>,
     /// Last rendered fullscreen view. When it changes, the content area is
     /// cleared first so a shorter view can't leave ghost characters from
     /// the previous frame behind.
@@ -768,6 +813,9 @@ impl App {
             kill_after_save: false,
             file_prompt: None,
             copy_buffer: String::new(),
+            last_was_kill: false,
+            last_was_undo: false,
+            emacs_undo_reversed: false,
             clipboard: arboard::Clipboard::new().ok(),
             results_layout: ResultsLayout::default(),
             mouse_capture: initial_mouse_capture,
@@ -775,6 +823,8 @@ impl App {
             search: None,
             last_search_query: String::new(),
             needs_clear: false,
+            dirty: true,
+            last_f2_age_secs: None,
             last_view_key: None,
         })
     }
@@ -785,10 +835,11 @@ impl App {
         // support — mintty/git-bash and proxies don't, and pushing
         // unconditionally leaves Ctrl+M / Ctrl+Enter ambiguous anyway.
         // (crossterm docs: only kitty/foot/WezTerm/Alacritty et al. support it.)
-        self.keyboard_enhanced = matches!(
-            crossterm::terminal::supports_keyboard_enhancement(),
-            Ok(true)
-        );
+        self.keyboard_enhanced = should_probe_keyboard_enhancement()
+            && matches!(
+                crossterm::terminal::supports_keyboard_enhancement(),
+                Ok(true)
+            );
         let kb_enhanced = self.keyboard_enhanced;
         let _guard = TerminalGuard {
             keyboard_enhanced: kb_enhanced,
@@ -799,24 +850,26 @@ impl App {
             prev_hook(info);
         }));
 
-        let mut stdout = io::stdout();
-        let _ = execute!(
+        let mut stdout = BufWriter::with_capacity(64 * 1024, io::stdout());
+        let _ = queue!(
             stdout,
             EnterAlternateScreen,
             crossterm::event::EnableBracketedPaste,
             crossterm::cursor::Show
         );
         if self.mouse_capture {
-            let _ = execute!(stdout, crossterm::event::EnableMouseCapture);
+            let _ = write_enable_mouse(&mut stdout);
         }
         if self.keyboard_enhanced {
-            let _ = execute!(
+            let _ = queue!(
                 stdout,
                 crossterm::event::PushKeyboardEnhancementFlags(
                     crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                        | crossterm::event::KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS,
                 ),
             );
         }
+        let _ = stdout.flush();
         let backend = CrosstermBackend::new(stdout);
         let mut terminal = Terminal::new(backend)?;
 
@@ -849,7 +902,7 @@ impl App {
 
     fn run_loop(
         &mut self,
-        terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+        terminal: &mut Terminal<CrosstermBackend<BufWriter<Stdout>>>,
     ) -> anyhow::Result<()> {
         while !self.should_quit {
             self.session_manager.poll_result();
@@ -865,33 +918,70 @@ impl App {
             self.session_manager.tick_session_view();
             self.session_manager.tick_perf();
 
-            terminal.draw(|f| self.ui(f))?;
-
-            // Terminals behind jump proxies don't always report resizes, and
-            // dropped escape sequences can leave ghost cells behind: a full
-            // clear forces the next frame to repaint everything.
+            if self.session_manager.take_dirty() {
+                self.dirty = true;
+            }
+            // Refresh F2 `{}s ago` title once per second while in SessionView.
+            let f2_age = if self.session_manager.active_session().mode == SessionMode::SessionView {
+                self.session_manager.session_list_age_secs()
+            } else {
+                None
+            };
+            if f2_age != self.last_f2_age_secs {
+                self.last_f2_age_secs = f2_age;
+                if self.session_manager.active_session().mode == SessionMode::SessionView {
+                    self.dirty = true;
+                }
+            }
             if self.needs_clear {
-                let _ = terminal.clear();
-                self.needs_clear = false;
-                terminal.draw(|f| self.ui(f))?;
+                self.dirty = true;
             }
 
+            if self.dirty {
+                let _ = queue!(terminal.backend_mut(), BeginSynchronizedUpdate);
+                if self.needs_clear {
+                    let _ = terminal.clear();
+                    self.needs_clear = false;
+                }
+                terminal.draw(|f| self.ui(f))?;
+                let _ = queue!(terminal.backend_mut(), EndSynchronizedUpdate);
+                let _ = io::Write::flush(terminal.backend_mut());
+                self.dirty = false;
+            }
+
+            // Relax poll cadence when idle (no in-flight jobs, debounces, or
+            // active status TTL) to save CPU and syscalls.
+            let poll_timeout = if self.session_manager.has_pending_work() {
+                Duration::from_millis(50)
+            } else {
+                Duration::from_millis(200)
+            };
+
             // git-bash/mintty doesn't emit bracketed paste — pastes arrive as
-            // a burst of individual key events. When a text key lands, collect
-            // everything queued plus a short 2ms tail (SSH may split the write)
-            // so the batch handler can reassemble it into one paste. Non-text
-            // events (mouse drags/moves, shortcuts) drain immediately with 0ms
-            // wait so a high-polling-rate mouse can never starve rendering.
-            if event::poll(Duration::from_millis(50))? {
+            // a burst of individual key events. Once >=2 text keys arrive, use
+            // a slightly wider 6ms tail to survive SSH packet jitter without
+            // adding latency to single keystrokes.
+            if event::poll(poll_timeout)? {
                 let first = event::read()?;
-                let tail = match first {
-                    Event::Key(k) if text_of_key(k).is_some() => Duration::from_millis(2),
-                    _ => Duration::from_millis(0),
-                };
+                let mut text_keys = usize::from(matches!(first, Event::Key(k) if text_of_key(k).is_some()));
                 let mut batch = vec![first];
                 let deadline = Instant::now() + Duration::from_millis(50);
-                while batch.len() < 4096 && Instant::now() < deadline && event::poll(tail)? {
-                    batch.push(event::read()?);
+                while batch.len() < 4096 && Instant::now() < deadline {
+                    let tail = if text_keys >= 2 {
+                        Duration::from_millis(6)
+                    } else if text_keys == 1 {
+                        Duration::from_millis(2)
+                    } else {
+                        Duration::from_millis(0)
+                    };
+                    if !event::poll(tail)? {
+                        break;
+                    }
+                    let ev = event::read()?;
+                    if matches!(ev, Event::Key(k) if text_of_key(k).is_some()) {
+                        text_keys += 1;
+                    }
+                    batch.push(ev);
                 }
                 self.handle_events(batch);
             }
@@ -901,15 +991,26 @@ impl App {
 
     fn handle_event(&mut self, ev: Event) {
         match ev {
-            Event::Key(key) => self.handle_key(key),
-            Event::Mouse(mouse) => self.handle_mouse(mouse),
+            Event::Key(key) => {
+                if key.kind != event::KeyEventKind::Release {
+                    self.dirty = true;
+                }
+                self.handle_key(key);
+            }
+            Event::Mouse(mouse) => {
+                if matches!(mouse.kind, MouseEventKind::Moved) {
+                    return;
+                }
+                self.dirty = true;
+                self.handle_mouse(mouse);
+            }
             Event::Resize(_, _) => {
-                // Window moves/resizes on some terminals (git-bash/mintty
-                // behind a jump proxy) arrive as bare resizes or not at
-                // all; force a full repaint so stale cells can't linger.
-                self.needs_clear = true;
+                // ratatui's `autoresize()` already clears when dimensions
+                // change; mark dirty so we repaint once without a double draw.
+                self.dirty = true;
             }
             Event::Paste(text) => {
+                self.dirty = true;
                 if self.search.is_some() {
                     self.search_push_text(&text);
                 } else {
@@ -920,28 +1021,40 @@ impl App {
         }
     }
 
-    /// Handle all events read in one loop tick. When a terminal (or a proxy)
-    /// lacks bracketed paste, a paste arrives as a burst of plain key events.
-    /// Reassemble that burst and run it through the normal paste path, so a
-    /// multi-line paste can't execute a statement line by line and a pasted
-    /// tab can't cycle focus. Anything that isn't plain text (a shortcut,
-    /// mouse event, key release, ...) falls back to per-event handling.
+    /// Handle all events read in one loop tick. Partition contiguous runs of
+    /// plain text key events so a stray mouse/resize/release event inside the
+    /// batch cannot poison an unbracketed paste burst.
     fn handle_events(&mut self, events: Vec<Event>) {
-        // While searching, a key burst is query text, not an editor paste.
-        if self.search.is_some() && events.len() > 1 {
-            if let Some(text) = text_from_key_burst(&events) {
-                self.search_push_text(&text);
-                return;
+        let mut i = 0;
+        while i < events.len() {
+            if matches!(events[i], Event::Key(k) if text_of_key(k).is_some()) {
+                let start = i;
+                while i < events.len()
+                    && matches!(events[i], Event::Key(k) if text_of_key(k).is_some())
+                {
+                    i += 1;
+                }
+                let run = &events[start..i];
+                if run.len() > 1 {
+                    if let Some(text) = text_from_key_burst(run) {
+                        self.dirty = true;
+                        if self.search.is_some() {
+                            self.search_push_text(&text);
+                            continue;
+                        }
+                        if self.paste_target_is_text() {
+                            self.paste_text(&text);
+                            continue;
+                        }
+                    }
+                }
+                for ev in run {
+                    self.handle_event(ev.clone());
+                }
+            } else {
+                self.handle_event(events[i].clone());
+                i += 1;
             }
-        }
-        if events.len() > 1 && self.paste_target_is_text() {
-            if let Some(text) = text_from_key_burst(&events) {
-                self.paste_text(&text);
-                return;
-            }
-        }
-        for ev in events {
-            self.handle_event(ev);
         }
     }
 
@@ -970,6 +1083,7 @@ impl App {
     /// spaces (a literal Tab can't be typed — it cycles focus — and
     /// `insert_char` drops control chars, so pasted indentation would vanish).
     fn paste_text(&mut self, text: &str) {
+        self.last_was_kill = false;
         // Pasted text changes the word under the popup; close it rather than
         // accept into a range computed before the paste.
         self.session_manager.close_completion();
@@ -1050,7 +1164,6 @@ impl App {
     /// Bound to both Ctrl+M (needs Kitty CSI-u) and Alt+M (plain ESC m,
     /// survives git-bash/mintty and jump-host proxies).
     fn toggle_mouse_capture(&mut self) {
-        use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
         self.mouse_capture = !self.mouse_capture;
         if !self.mouse_capture && self.active_window == ActiveWindow::Sidebar {
             self.active_window = ActiveWindow::Editor;
@@ -1061,15 +1174,16 @@ impl App {
         self.selecting_table = false;
         {
             let s = self.session_manager.active_session_mut();
-            s.editor_selection = None;
+            s.clear_selection();
             s.table_selection = None;
         }
         let mut stdout = io::stdout();
         let _ = if self.mouse_capture {
-            execute!(stdout, EnableMouseCapture)
+            write_enable_mouse(&mut stdout)
         } else {
-            execute!(stdout, DisableMouseCapture)
+            write_disable_mouse(&mut stdout)
         };
+        let _ = stdout.flush();
         let msg = if self.mouse_capture {
             "Mouse capture ON (Alt+M for native copy)"
         } else {
@@ -1098,6 +1212,85 @@ impl App {
             clamp_scroll_offsets(s.scroll_offset, s.col_scroll_offset, total_rows, total_cols);
         s.scroll_offset = row;
         s.col_scroll_offset = col;
+    }
+
+    /// Store killed editor text in the clipboard + internal copy buffer.
+    /// Consecutive kills accumulate (`prepend` for backward kills, append for
+    /// forward kills), matching Emacs kill-ring behavior.
+    fn record_kill(&mut self, killed: String, prepend: bool, prev_was_kill: bool) {
+        if killed.is_empty() {
+            return;
+        }
+        let combined = if prev_was_kill && !self.copy_buffer.is_empty() {
+            if prepend {
+                format!("{}{}", killed, self.copy_buffer)
+            } else {
+                format!("{}{}", self.copy_buffer, killed)
+            }
+        } else {
+            killed
+        };
+        let _ = self.copy_and_remember(&combined);
+        self.last_was_kill = true;
+    }
+
+    /// Perform an editor undo (or redo when `reversed` is true, via Emacs
+    /// `Ctrl+G` undo-chain reversal).
+    fn editor_undo(&mut self, reversed: bool) {
+        self.session_manager.close_completion();
+        let s = self.session_manager.active_session_mut();
+        s.clear_selection();
+        if reversed {
+            if s.editor.redo() {
+                s.set_status("Redo");
+                self.last_was_undo = true;
+                self.emacs_undo_reversed = true;
+            } else {
+                s.set_status("Nothing to redo");
+                self.last_was_undo = true;
+                self.emacs_undo_reversed = false;
+            }
+        } else if s.editor.undo() {
+            s.set_status("Undo");
+            self.last_was_undo = true;
+        } else {
+            s.set_status("Nothing to undo");
+            self.last_was_undo = true;
+        }
+    }
+
+    /// Perform an explicit editor redo (`Alt+Shift+Z`, `Ctrl+?`, `Ctrl+Alt+_`,
+    /// `Ctrl+X U`).
+    fn editor_redo(&mut self) {
+        self.session_manager.close_completion();
+        let s = self.session_manager.active_session_mut();
+        s.clear_selection();
+        if s.editor.redo() {
+            s.set_status("Redo");
+            self.last_was_undo = true;
+        } else {
+            s.set_status("Nothing to redo");
+        }
+    }
+
+    /// Toggle the Emacs-style persistent mark at the current editor cursor.
+    fn toggle_editor_mark(&mut self) {
+        let s = self.session_manager.active_session_mut();
+        if s.editor_mark_active {
+            s.clear_selection();
+            s.set_status("Mark deactivated");
+        } else {
+            s.editor.snap_cursor_to_char_boundary();
+            let (r, c) = (s.editor.cursor_row, s.editor.cursor_col);
+            s.editor_mark_active = true;
+            s.editor_selection = Some(EditorSelection {
+                anchor_row: r,
+                anchor_col: c,
+                cursor_row: r,
+                cursor_col: c,
+            });
+            s.set_status("Mark set");
+        }
     }
 
     /// Copy `text` to every clipboard we have (OS + helpers + OSC52) and
@@ -1141,9 +1334,9 @@ impl App {
         }
         // Oversize OSC52 payloads are dropped by design (terminal escape
         // limits); say so instead of a generic failure.
-        if chars > MAX_OSC52_BYTES / 4 {
+        if chars > MAX_OSC52_BYTES {
             return format!(
-                "Copy failed ({} chars): too large for terminal clipboard (OSC52 limit ~500KB) and no OS clipboard/helper — use Alt+M (Mouse:OFF) + terminal selection, or narrow the selection",
+                "Copy failed ({} chars): too large for terminal clipboard (OSC52 limit ~75KB) and no OS clipboard/helper — use Alt+M (Mouse:OFF) + terminal selection, or narrow the selection",
                 chars
             );
         }
@@ -1362,6 +1555,7 @@ impl App {
     /// Whether `key` toggles mouse capture. Ctrl+M needs the Kitty CSI-u
     /// protocol; Alt+M (plain `ESC m`) survives git-bash/mintty and proxies,
     /// so both are accepted (case-insensitive, Shift-tolerant).
+    #[cfg(test)]
     fn is_mouse_toggle(key: event::KeyEvent) -> bool {
         if !matches!(key.code, KeyCode::Char('m') | KeyCode::Char('M')) {
             return false;
@@ -1373,6 +1567,7 @@ impl App {
     /// Ctrl+V / Ctrl+Shift+V) and Shift+Insert read the OS clipboard and
     /// insert it via the same path as bracketed paste. Works with mouse
     /// capture ON or OFF — the easy-paste counterpart to Mouse:OFF copy.
+    #[allow(dead_code)]
     fn is_paste_key(key: event::KeyEvent) -> bool {
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
@@ -1793,10 +1988,7 @@ impl App {
                 let lines: Vec<String> = sql.lines().map(|s| s.to_string()).collect();
                 find_line_matches(&lines, query)
             }
-            SearchTarget::History => {
-                let labels = session.query_history.clone();
-                find_list_matches(&labels, query)
-            }
+            SearchTarget::History => find_list_matches(&session.query_history, query),
             SearchTarget::Help => {
                 let labels = crate::tui::widgets::help_search_lines();
                 find_list_matches(&labels, query)
@@ -1866,7 +2058,7 @@ impl App {
                 session.editor.cursor_row = row.min(session.editor.lines.len().saturating_sub(1));
                 session.editor.cursor_col = col;
                 session.editor.snap_cursor_to_char_boundary();
-                session.editor_selection = None;
+                session.clear_selection();
             }
             (SearchTarget::Results, SearchMatch::TableCell { row, col }) => {
                 // Clamp to displayed data (honoring transpose/diff_only):
@@ -2552,10 +2744,12 @@ impl App {
                             }
                         }
                     } else {
+                        self.last_was_kill = false;
                         self.click_editor(mouse.column, mouse.row);
                         // Start a drag-selection: a plain click just places the
                         // cursor (empty selection, cleared on release).
                         let s = self.session_manager.active_session_mut();
+                        s.editor_mark_active = false;
                         let (r, c) = (s.editor.cursor_row, s.editor.cursor_col);
                         s.editor_selection = Some(EditorSelection {
                             anchor_row: r,
@@ -2943,11 +3137,12 @@ impl App {
         if key.kind == event::KeyEventKind::Release {
             return;
         }
+        let prev_was_kill = std::mem::take(&mut self.last_was_kill);
+        let prev_was_undo = std::mem::take(&mut self.last_was_undo);
+        let prev_undo_reversed = std::mem::take(&mut self.emacs_undo_reversed);
 
         if self.show_startup_help {
-            if key.modifiers.contains(KeyModifiers::CONTROL)
-                && matches!(key.code, KeyCode::Char('q') | KeyCode::Char('Q'))
-            {
+            if matches_any(&self.config.keybindings.global.quit, key) {
                 self.request_quit();
                 return;
             }
@@ -2984,26 +3179,19 @@ impl App {
 
         // Mouse toggle works in every mode (command bar, dialogs, browsers):
         // Alt+M is the git-bash-safe alias for Ctrl+M.
-        if Self::is_mouse_toggle(key) {
+        if matches_any(&self.config.keybindings.global.toggle_mouse, key) {
             self.toggle_mouse_capture();
             return;
         }
-        // Never trap the user: Ctrl+Q quits from anywhere (command bar,
-        // dialogs, browsers), not just the query view. Guarded when any
-        // tab holds unsaved file work (second press quits without saving).
-        if key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Char('q') | KeyCode::Char('Q'))
-        {
+        // Never trap the user: quit works from anywhere (command bar, dialogs,
+        // browsers), not just the query view. Guarded when any tab holds
+        // unsaved file work (second press quits without saving).
+        if matches_any(&self.config.keybindings.global.quit, key) {
             self.request_quit();
             return;
         }
-        // Normal Linux job control: Ctrl+Z suspends to the shell (`fg`
-        // resumes). Raw mode disables ISIG so the key arrives as an event
-        // instead of a signal — handle it explicitly here so it works in
-        // every mode. Zoom/maximize lives on F11 in all views.
-        if key.modifiers == KeyModifiers::CONTROL
-            && matches!(key.code, KeyCode::Char('z') | KeyCode::Char('Z'))
-        {
+        // Normal Linux job control: suspend to the shell (`fg` resumes).
+        if matches_any(&self.config.keybindings.global.suspend, key) {
             self.pending_ctrl_x = false;
             self.suspend_to_shell();
             return;
@@ -3013,7 +3201,7 @@ impl App {
         // query, Enter/Esc keep the match, Ctrl-G aborts. Paste lands in
         // the query, not the editor.
         if self.search.is_some() {
-            if Self::is_paste_key(key) {
+            if matches_any(&self.config.keybindings.global.paste, key) {
                 self.paste_from_clipboard();
                 return;
             }
@@ -3026,7 +3214,7 @@ impl App {
         // Explicit keyboard paste (Ctrl+V / Shift+Ins) works in the command
         // bar, the connection dialog and the SQL editor — both with mouse
         // capture ON and OFF.
-        if Self::is_paste_key(key) {
+        if matches_any(&self.config.keybindings.global.paste, key) {
             self.paste_from_clipboard();
             return;
         }
@@ -3059,93 +3247,108 @@ impl App {
             self.pending_ctrl_x = false;
         }
         if mode == SessionMode::Query
-            && key.modifiers == KeyModifiers::CONTROL
-            && matches!(key.code, KeyCode::Char('x') | KeyCode::Char('X'))
+            && !self.pending_ctrl_x
+            && matches_any(&self.config.keybindings.query.ctrl_x_prefix, key)
         {
             self.pending_ctrl_x = true;
+            // Preserve undo-chain state across the `Ctrl+X` prefix so `Ctrl+X u`
+            // after `Ctrl+G` honors the reversed undo direction.
+            self.last_was_undo = prev_was_undo;
+            self.emacs_undo_reversed = prev_undo_reversed;
             self.session_manager.active_session_mut().set_status(
-                "Ctrl+X … (Ctrl+F open · d dired · k kill · Ctrl+S save · Ctrl+W save-as · Ctrl+N new · Ctrl+G cancel)"
+                "Ctrl+X … (Ctrl+F open · d dired · k kill · Ctrl+S save · Ctrl+W save-as · Ctrl+N new · u/U undo/redo · Space/m mark · Ctrl+G cancel)"
                     .to_string(),
             );
             return;
         }
         if mode == SessionMode::Query && self.pending_ctrl_x {
-            let handled = match (key.modifiers, key.code) {
-                (KeyModifiers::CONTROL, KeyCode::Char('f') | KeyCode::Char('F')) => {
-                    self.pending_ctrl_x = false;
+            let handled = if matches_any(&self.config.keybindings.ctrl_x.find_file, key) {
+                self.pending_ctrl_x = false;
+                let prefill = self.dir_prompt_prefill();
+                self.open_file_prompt(FilePromptKind::FindFile, prefill);
+                true
+            } else if matches_any(&self.config.keybindings.ctrl_x.dired, key) {
+                self.pending_ctrl_x = false;
+                self.open_dired(None);
+                true
+            } else if matches_any(&self.config.keybindings.ctrl_x.kill_buffer, key) {
+                self.pending_ctrl_x = false;
+                self.kill_buffer_requested();
+                true
+            } else if matches_any(&self.config.keybindings.ctrl_x.save_file, key) {
+                self.pending_ctrl_x = false;
+                if self
+                    .session_manager
+                    .active_session()
+                    .editor
+                    .file_path
+                    .is_none()
+                {
                     let prefill = self.dir_prompt_prefill();
-                    self.open_file_prompt(FilePromptKind::FindFile, prefill);
-                    true
-                }
-                (KeyModifiers::NONE, KeyCode::Char('d'))
-                | (KeyModifiers::CONTROL, KeyCode::Char('d') | KeyCode::Char('D')) => {
-                    self.pending_ctrl_x = false;
-                    self.open_dired(None);
-                    true
-                }
-                (KeyModifiers::NONE, KeyCode::Char('k') | KeyCode::Char('K'))
-                | (KeyModifiers::CONTROL, KeyCode::Char('k') | KeyCode::Char('K')) => {
-                    self.pending_ctrl_x = false;
-                    self.kill_buffer_requested();
-                    true
-                }
-                (KeyModifiers::CONTROL, KeyCode::Char('s') | KeyCode::Char('S')) => {
-                    self.pending_ctrl_x = false;
-                    if self
-                        .session_manager
-                        .active_session()
-                        .editor
-                        .file_path
-                        .is_none()
-                    {
-                        let prefill = self.dir_prompt_prefill();
-                        self.open_file_prompt(FilePromptKind::WriteFile, prefill);
-                    } else {
-                        self.save_file_now(None);
-                    }
-                    true
-                }
-                (KeyModifiers::CONTROL, KeyCode::Char('w') | KeyCode::Char('W')) => {
-                    self.pending_ctrl_x = false;
-                    let prefill = match self
-                        .session_manager
-                        .active_session()
-                        .editor
-                        .file_path
-                        .as_ref()
-                    {
-                        Some(p) => p.display().to_string(),
-                        None => self.dir_prompt_prefill(),
-                    };
                     self.open_file_prompt(FilePromptKind::WriteFile, prefill);
-                    true
+                } else {
+                    self.save_file_now(None);
                 }
-                (KeyModifiers::CONTROL, KeyCode::Char('n') | KeyCode::Char('N')) => {
-                    self.pending_ctrl_x = false;
-                    self.new_file_guarded();
-                    true
+                true
+            } else if matches_any(&self.config.keybindings.ctrl_x.save_file_as, key) {
+                self.pending_ctrl_x = false;
+                let prefill = match self
+                    .session_manager
+                    .active_session()
+                    .editor
+                    .file_path
+                    .as_ref()
+                {
+                    Some(p) => p.display().to_string(),
+                    None => self.dir_prompt_prefill(),
+                };
+                self.open_file_prompt(FilePromptKind::WriteFile, prefill);
+                true
+            } else if matches_any(&self.config.keybindings.ctrl_x.new_file, key) {
+                self.pending_ctrl_x = false;
+                self.new_file_guarded();
+                true
+            } else if matches_any(&self.config.keybindings.ctrl_x.quit, key) {
+                self.pending_ctrl_x = false;
+                self.request_quit();
+                true
+            } else if matches_any(&self.config.keybindings.ctrl_x.redo, key) {
+                // Check explicit redo before undo so Shift+U / Ctrl+Shift+U wins.
+                self.pending_ctrl_x = false;
+                if self.active_window == ActiveWindow::Editor
+                    && self.session_manager.active_session().dired.is_none()
+                {
+                    self.editor_redo();
                 }
-                (KeyModifiers::CONTROL, KeyCode::Char('c') | KeyCode::Char('C'))
-                | (KeyModifiers::CONTROL, KeyCode::Char('q') | KeyCode::Char('Q')) => {
-                    self.pending_ctrl_x = false;
-                    self.request_quit();
-                    true
+                true
+            } else if matches_any(&self.config.keybindings.ctrl_x.undo, key) {
+                self.pending_ctrl_x = false;
+                if self.active_window == ActiveWindow::Editor
+                    && self.session_manager.active_session().dired.is_none()
+                {
+                    self.editor_undo(prev_undo_reversed);
                 }
-                (KeyModifiers::CONTROL, KeyCode::Char('g') | KeyCode::Char('G')) => {
-                    self.pending_ctrl_x = false;
+                true
+            } else if matches_any(&self.config.keybindings.ctrl_x.toggle_mark, key) {
+                self.pending_ctrl_x = false;
+                if self.active_window == ActiveWindow::Editor
+                    && self.session_manager.active_session().dired.is_none()
+                {
+                    self.toggle_editor_mark();
+                } else {
                     self.session_manager
                         .active_session_mut()
-                        .set_status("Ctrl+X cancelled".to_string());
-                    true
+                        .set_status("Mark is only available in the SQL editor".to_string());
                 }
-                (KeyModifiers::NONE, KeyCode::Esc) => {
-                    self.pending_ctrl_x = false;
-                    self.session_manager
-                        .active_session_mut()
-                        .set_status("Ctrl+X cancelled".to_string());
-                    true
-                }
-                _ => false,
+                true
+            } else if matches_any(&self.config.keybindings.ctrl_x.cancel, key) {
+                self.pending_ctrl_x = false;
+                self.session_manager
+                    .active_session_mut()
+                    .set_status("Ctrl+X cancelled".to_string());
+                true
+            } else {
+                false
             };
             if handled {
                 return;
@@ -3155,11 +3358,9 @@ impl App {
             self.pending_ctrl_x = false;
         }
 
-        // Ctrl-S starts incremental search in the current view (editor,
-        // results, explorer, F2 panes, DDL, perf, history, help).
-        if key.modifiers == KeyModifiers::CONTROL
-            && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S'))
-        {
+        // Start incremental search in the current view (editor, results,
+        // explorer, F2 panes, DDL, perf, history, help).
+        if matches_any(&self.config.keybindings.global.search, key) {
             self.search_start();
             return;
         }
@@ -3212,7 +3413,7 @@ impl App {
         let popup_open = self.session_manager.active_session().completion.is_some();
         let dired_open = self.session_manager.active_session().dired.is_some();
         if mode == SessionMode::Query && self.active_window == ActiveWindow::Editor && !dired_open {
-            if Self::is_completion_key(key) {
+            if matches_any(&self.config.keybindings.editor.complete, key) {
                 self.session_manager.open_completion();
                 return;
             }
@@ -3249,272 +3450,204 @@ impl App {
             self.session_manager.close_completion();
         }
 
-        match (key.modifiers, key.code) {
-            (KeyModifiers::CONTROL, KeyCode::Char('q')) => {
-                self.request_quit();
+        if matches_any(&self.config.keybindings.query.command_bar, key) {
+            self.session_manager.close_completion();
+            self.command_mode = true;
+            self.command_input.clear();
+            self.command_error = None;
+            self.command_confirm = None;
+            return;
+        } else if matches_any(&self.config.keybindings.query.new_tab, key) {
+            self.session_manager.close_completion();
+            self.session_manager.add_session();
+            return;
+        } else if matches_any(&self.config.keybindings.query.close_tab, key) {
+            let idx = self.session_manager.active_idx;
+            if self.session_manager.sessions.len() <= 1 {
                 return;
             }
-            // Enter tmux-style command bar (Ctrl+:). Full-width '；' and
-            // Ctrl+; are also accepted for convenience on non-US layouts.
-            (KeyModifiers::CONTROL, KeyCode::Char(':'))
-            | (KeyModifiers::CONTROL, KeyCode::Char(';'))
-            | (KeyModifiers::CONTROL, KeyCode::Char('：')) => {
-                self.session_manager.close_completion();
-                self.command_mode = true;
-                self.command_input.clear();
-                self.command_error = None;
-                self.command_confirm = None;
-                return;
-            }
-            (KeyModifiers::CONTROL, KeyCode::Char('t')) => {
-                self.session_manager.close_completion();
-                self.session_manager.add_session();
-                return;
-            }
-            (KeyModifiers::CONTROL, KeyCode::Char('w')) => {
-                let idx = self.session_manager.active_idx;
-                if self.session_manager.sessions.len() <= 1 {
-                    return;
-                }
-                // Two-step close when the tab holds unsaved work: first
-                // press arms, second press within 5s closes. Dirty file
-                // buffers always confirm (even when the SQL is whitespace),
-                // with a hint to save first.
-                let (needs_confirm, dirty) = {
-                    let s = self.session_manager.active_session();
-                    (
-                        !s.editor.text().trim().is_empty()
-                            || s.editor.dirty
-                            || s.pending_query
-                            || s.paging
-                            || s.connecting,
-                        s.editor.dirty,
-                    )
-                };
-                if needs_confirm {
-                    let now = Instant::now();
-                    let armed = matches!(self.pending_close_tab, Some((i, t))
-                        if i == idx && now.duration_since(t).as_secs() < 5);
-                    if !armed {
-                        self.pending_close_tab = Some((idx, now));
-                        self.session_manager.active_session_mut().set_status(
-                            if dirty {
-                                "Unsaved changes — press Ctrl+W again to close without saving (:w to save)"
-                            } else {
-                                "Press Ctrl+W again to close this tab (editor has SQL)"
-                            },
-                        );
-                        return;
-                    }
-                }
-                self.pending_close_tab = None;
-                self.session_manager.remove_session(idx);
-                return;
-            }
-            (KeyModifiers::CONTROL, KeyCode::Right) | (KeyModifiers::ALT, KeyCode::Right) => {
-                // In the SQL editor Ctrl+Right jumps by word (readline-style);
-                // Alt+Right always switches tabs. Elsewhere both switch tabs.
-                let in_editor = self.session_manager.active_session().mode
-                    == SessionMode::Query
-                    && self.active_window == ActiveWindow::Editor;
-                if in_editor && key.modifiers.contains(KeyModifiers::CONTROL) {
-                    let s = self.session_manager.active_session_mut();
-                    s.editor_selection = None;
-                    s.editor.move_word_right();
-                    return;
-                }
-                self.session_manager.switch_next();
-                return;
-            }
-            (KeyModifiers::CONTROL, KeyCode::Left) | (KeyModifiers::ALT, KeyCode::Left) => {
-                let in_editor = self.session_manager.active_session().mode
-                    == SessionMode::Query
-                    && self.active_window == ActiveWindow::Editor;
-                if in_editor && key.modifiers.contains(KeyModifiers::CONTROL) {
-                    let s = self.session_manager.active_session_mut();
-                    s.editor_selection = None;
-                    s.editor.move_word_left();
-                    return;
-                }
-                self.session_manager.switch_prev();
-                return;
-            }
-            (KeyModifiers::ALT, KeyCode::Char(c @ '1'..='9')) => {
-                self.session_manager.switch_to(c as usize - '1' as usize);
-                return;
-            }
-            (KeyModifiers::CONTROL, KeyCode::Char('o')) => {
-                self.session_manager.close_completion();
-                let session = self.session_manager.active_session_mut();
-                session.conn_dialog_backup = Some(session.conn_dialog.clone());
-                let field = session.conn_dialog.active_field;
-                session.conn_dialog.select_field(field);
-                session.mode = SessionMode::ConnectionPickerDialog;
-                return;
-            }
-            (KeyModifiers::CONTROL, KeyCode::Char('c')) => {
-                // Standard copy key with a safety valve: a running query
-                // still wins (cancel it, so runaway queries stay stoppable);
-                // otherwise this is the same contextual copy as Ctrl+Y —
-                // selection first, else the statement/table the focused
-                // pane shows.
-                // (`cancel_query` is a silent no-op when idle.)
-                if self.session_manager.active_session().pending_query {
-                    self.session_manager.cancel_query();
-                } else {
-                    self.copy_focused_to_clipboard();
-                }
-                return;
-            }
-            (KeyModifiers::NONE, KeyCode::Esc) => {
-                let session = self.session_manager.active_session();
-                if session.pending_query {
-                    self.session_manager.cancel_query();
-                    return;
-                }
-            }
-            (KeyModifiers::CONTROL, KeyCode::Char('b')) => {
-                self.hide_sidebar = !self.hide_sidebar;
-                return;
-            }
-            // NOTE: mouse toggle (Ctrl+M / Alt+M) is handled at the top of
-            // handle_key so it works in every mode, even without Kitty CSI-u.
-            // (Zoom is F11 everywhere; Ctrl+Z suspends to the shell.)
-            (KeyModifiers::NONE, KeyCode::F(11)) => {
-                self.maximized_box = match self.maximized_box {
-                    None => Some(match self.active_window {
-                        ActiveWindow::Editor => MaximizedBox::Editor,
-                        ActiveWindow::Results => MaximizedBox::Results,
-                        ActiveWindow::Sidebar => MaximizedBox::Sidebar,
-                    }),
-                    Some(_) => None,
-                };
-                return;
-            }
-            // Ctrl+Y: contextual copy — the focused pane decides. Results
-            // (or Sidebar) copies the table drag-selection if present, else
-            // the full table; the Editor copies the drag-selection if
-            // present, else the SQL statement at the cursor (with multiple
-            // statements, only the one under the cursor). Alt+Y always
-            // copies SQL explicitly.
-            (KeyModifiers::CONTROL, KeyCode::Char('y'))
-            | (KeyModifiers::CONTROL, KeyCode::Char('Y')) => {
-                self.copy_focused_to_clipboard();
-                return;
-            }
-            // Alt+Y: SQL under cursor, never with line numbers (built from
-            // editor.lines, plus OSC52 so it lands on the local clipboard
-            // over SSH). Plain `ESC y` survives git-bash like Alt+M/Alt+Enter.
-            (KeyModifiers::ALT, KeyCode::Char('y')) | (KeyModifiers::ALT, KeyCode::Char('Y')) => {
-                self.copy_sql_to_clipboard();
-                return;
-            }
-            (KeyModifiers::ALT, KeyCode::Up) => {
-                self.editor_height = (self.editor_height + 2).min(40);
-                return;
-            }
-            (KeyModifiers::ALT, KeyCode::Down) => {
-                self.editor_height = self.editor_height.saturating_sub(2).max(4);
-                return;
-            }
-            (KeyModifiers::CONTROL, KeyCode::Char('f')) => {
-                self.session_manager.fetch_next_page();
-                return;
-            }
-            (KeyModifiers::CONTROL, KeyCode::Char('d')) => {
-                self.result_format = self.result_format.cycle();
-                return;
-            }
-            // Alt+T: Excel-style transpose (rows ↔ columns) of the loaded
-            // page. Copy, search and mouse selection follow the view.
-            (KeyModifiers::ALT, KeyCode::Char('t') | KeyCode::Char('T')) => {
-                self.toggle_transpose();
-                return;
-            }
-            // Alt+D: in the transposed view, keep only original columns
-            // whose values differ across the loaded rows. From the normal
-            // view it enables the transpose too, so one key is enough.
-            (KeyModifiers::ALT, KeyCode::Char('d') | KeyCode::Char('D')) => {
-                self.toggle_differences();
-                return;
-            }
-            (KeyModifiers::NONE, KeyCode::Tab) | (KeyModifiers::SHIFT, KeyCode::BackTab) => {
-                self.active_window = match self.active_window {
-                    ActiveWindow::Editor => ActiveWindow::Results,
-                    ActiveWindow::Results => {
-                        if self.sidebar_hidden() {
-                            ActiveWindow::Editor
+            let (needs_confirm, dirty) = {
+                let s = self.session_manager.active_session();
+                (
+                    !s.editor.text().trim().is_empty()
+                        || s.editor.dirty
+                        || s.pending_query
+                        || s.paging
+                        || s.connecting,
+                    s.editor.dirty,
+                )
+            };
+            if needs_confirm {
+                let now = Instant::now();
+                let armed = matches!(self.pending_close_tab, Some((i, t))
+                    if i == idx && now.duration_since(t).as_secs() < 5);
+                if !armed {
+                    self.pending_close_tab = Some((idx, now));
+                    self.session_manager.active_session_mut().set_status(
+                        if dirty {
+                            "Unsaved changes — press Ctrl+W again to close without saving (:w to save)"
                         } else {
-                            ActiveWindow::Sidebar
-                        }
-                    }
-                    ActiveWindow::Sidebar => ActiveWindow::Editor,
-                };
-                return;
-            }
-            (KeyModifiers::CONTROL, KeyCode::Enter)
-            | (KeyModifiers::ALT, KeyCode::Enter)
-            | (KeyModifiers::CONTROL, KeyCode::Char('j'))
-            | (KeyModifiers::NONE, KeyCode::F(8))
-            | (KeyModifiers::NONE, KeyCode::F(9)) => {
-                // Execute statement under cursor
-                let session = self.session_manager.active_session();
-                if let Some(stmt) = session.editor.current_statement() {
-                    self.session_manager.execute_query(&stmt);
+                            "Press Ctrl+W again to close this tab (editor has SQL)"
+                        },
+                    );
+                    return;
                 }
-                return;
             }
-            (KeyModifiers::NONE, KeyCode::F(5)) | (KeyModifiers::CONTROL, KeyCode::Char('r')) => {
-                // Run script
-                let session = self.session_manager.active_session();
-                let stmts = session.editor.all_statements();
-                if !stmts.is_empty() {
-                    self.session_manager.execute_script(stmts);
-                }
-                return;
-            }
-            (KeyModifiers::NONE, KeyCode::F(1)) => {
-                self.session_manager.close_completion();
+            self.pending_close_tab = None;
+            self.session_manager.remove_session(idx);
+            return;
+        } else if matches_any(&self.config.keybindings.query.next_tab, key) {
+            let in_editor = self.session_manager.active_session().mode == SessionMode::Query
+                && self.active_window == ActiveWindow::Editor;
+            if in_editor && matches_any(&self.config.keybindings.editor.word_right, key) {
                 let s = self.session_manager.active_session_mut();
-                s.help_scroll = 0;
-                s.mode = SessionMode::Help;
+                s.move_editor_cursor(
+                    false,
+                    crate::db::session_manager::SqlEditor::move_word_right,
+                );
                 return;
             }
-            (KeyModifiers::NONE, KeyCode::F(2)) => {
-                self.session_manager.close_completion();
-                self.session_manager.enter_session_view();
+            self.session_manager.switch_next();
+            return;
+        } else if matches_any(&self.config.keybindings.query.prev_tab, key) {
+            let in_editor = self.session_manager.active_session().mode == SessionMode::Query
+                && self.active_window == ActiveWindow::Editor;
+            if in_editor && matches_any(&self.config.keybindings.editor.word_left, key) {
+                let s = self.session_manager.active_session_mut();
+                s.move_editor_cursor(
+                    false,
+                    crate::db::session_manager::SqlEditor::move_word_left,
+                );
                 return;
             }
-            (KeyModifiers::NONE, KeyCode::F(3)) => {
-                self.session_manager.close_completion();
-                self.session_manager.active_session_mut().mode = SessionMode::History;
+            self.session_manager.switch_prev();
+            return;
+        } else if let (KeyModifiers::ALT, KeyCode::Char(c @ '1'..='9')) =
+            (key.modifiers, key.code)
+        {
+            self.session_manager.switch_to(c as usize - '1' as usize);
+            return;
+        } else if matches_any(&self.config.keybindings.query.connect_dialog, key) {
+            self.session_manager.close_completion();
+            let session = self.session_manager.active_session_mut();
+            session.conn_dialog_backup = Some(session.conn_dialog.clone());
+            let field = session.conn_dialog.active_field;
+            session.conn_dialog.select_field(field);
+            session.mode = SessionMode::ConnectionPickerDialog;
+            return;
+        } else if matches_any(&self.config.keybindings.query.copy_or_cancel, key) {
+            let sess = self.session_manager.active_session();
+            if sess.pending_query || sess.paging {
+                self.session_manager.cancel_query();
+            } else {
+                self.copy_focused_to_clipboard();
+            }
+            return;
+        } else if (key.modifiers, key.code) == (KeyModifiers::NONE, KeyCode::Esc) {
+            let session = self.session_manager.active_session();
+            if session.pending_query || session.paging {
+                self.session_manager.cancel_query();
                 return;
             }
-            (KeyModifiers::NONE, KeyCode::F(4)) => {
-                self.session_manager.close_completion();
-                self.session_manager.open_ddl_at_cursor();
-                return;
-            }
-            (KeyModifiers::NONE, KeyCode::F(6)) => {
-                self.session_manager.close_completion();
-                self.perf_focus = PerfPane::Queries;
-                self.perf_maximized = false;
-                self.session_manager.enter_performance();
-                return;
-            }
-            (KeyModifiers::NONE, KeyCode::F(12)) => {
-                self.session_manager.close_completion();
-                // Toggle the DB explorer like a fullscreen browser (cf. F2).
-                let mode = self.session_manager.active_session().mode.clone();
-                if mode == SessionMode::DbExplorer {
-                    self.session_manager.active_session_mut().mode = SessionMode::Query;
-                    self.active_window = ActiveWindow::Editor;
-                } else {
-                    self.session_manager.enter_db_explorer();
+        } else if matches_any(&self.config.keybindings.query.toggle_sidebar, key) {
+            self.hide_sidebar = !self.hide_sidebar;
+            return;
+        } else if matches_any(&self.config.keybindings.query.maximize_pane, key) {
+            self.maximized_box = match self.maximized_box {
+                None => Some(match self.active_window {
+                    ActiveWindow::Editor => MaximizedBox::Editor,
+                    ActiveWindow::Results => MaximizedBox::Results,
+                    ActiveWindow::Sidebar => MaximizedBox::Sidebar,
+                }),
+                Some(_) => None,
+            };
+            return;
+        } else if matches_any(&self.config.keybindings.query.copy_focused, key) {
+            self.copy_focused_to_clipboard();
+            return;
+        } else if matches_any(&self.config.keybindings.query.copy_sql, key) {
+            self.copy_sql_to_clipboard();
+            return;
+        } else if matches_any(&self.config.keybindings.query.grow_editor, key) {
+            self.editor_height = (self.editor_height + 2).min(40);
+            return;
+        } else if matches_any(&self.config.keybindings.query.shrink_editor, key) {
+            self.editor_height = self.editor_height.saturating_sub(2).max(4);
+            return;
+        } else if matches_any(&self.config.keybindings.query.next_page, key) {
+            self.session_manager.fetch_next_page();
+            return;
+        } else if matches_any(&self.config.keybindings.query.cycle_format, key) {
+            self.result_format = self.result_format.cycle();
+            return;
+        } else if matches_any(&self.config.keybindings.query.toggle_transpose, key) {
+            self.toggle_transpose();
+            return;
+        } else if matches_any(&self.config.keybindings.query.toggle_differences, key) {
+            self.toggle_differences();
+            return;
+        } else if matches_any(&self.config.keybindings.query.next_pane, key)
+            || matches_any(&self.config.keybindings.query.prev_pane, key)
+        {
+            self.active_window = match self.active_window {
+                ActiveWindow::Editor => ActiveWindow::Results,
+                ActiveWindow::Results => {
+                    if self.sidebar_hidden() {
+                        ActiveWindow::Editor
+                    } else {
+                        ActiveWindow::Sidebar
+                    }
                 }
-                return;
+                ActiveWindow::Sidebar => ActiveWindow::Editor,
+            };
+            return;
+        } else if matches_any(&self.config.keybindings.query.execute_statement, key) {
+            let session = self.session_manager.active_session();
+            if let Some(stmt) = session.editor.current_statement() {
+                self.session_manager.execute_query(&stmt);
             }
-            _ => {}
+            return;
+        } else if matches_any(&self.config.keybindings.query.execute_script, key) {
+            let session = self.session_manager.active_session();
+            let stmts = session.editor.all_statements();
+            if !stmts.is_empty() {
+                self.session_manager.execute_script(stmts);
+            }
+            return;
+        } else if matches_any(&self.config.keybindings.query.help, key) {
+            self.session_manager.close_completion();
+            let s = self.session_manager.active_session_mut();
+            s.help_scroll = 0;
+            s.mode = SessionMode::Help;
+            return;
+        } else if matches_any(&self.config.keybindings.query.session_view, key) {
+            self.session_manager.close_completion();
+            self.session_manager.enter_session_view();
+            return;
+        } else if matches_any(&self.config.keybindings.query.history, key) {
+            self.session_manager.close_completion();
+            self.session_manager.active_session_mut().mode = SessionMode::History;
+            return;
+        } else if matches_any(&self.config.keybindings.query.describe_object, key) {
+            self.session_manager.close_completion();
+            self.session_manager.open_ddl_at_cursor();
+            return;
+        } else if matches_any(&self.config.keybindings.query.performance, key) {
+            self.session_manager.close_completion();
+            self.perf_focus = PerfPane::Queries;
+            self.perf_maximized = false;
+            self.session_manager.enter_performance();
+            return;
+        } else if matches_any(&self.config.keybindings.query.db_explorer, key) {
+            self.session_manager.close_completion();
+            let mode = self.session_manager.active_session().mode.clone();
+            if mode == SessionMode::DbExplorer {
+                self.session_manager.active_session_mut().mode = SessionMode::Query;
+                self.active_window = ActiveWindow::Editor;
+            } else {
+                self.session_manager.enter_db_explorer();
+            }
+            return;
         }
 
         // Typing a printable character (or a single-character paste) while a
@@ -3547,116 +3680,143 @@ impl App {
             return;
         }
 
+        let mut pending_kill: Option<(String, bool)> = None;
+        let mut copy_region = false;
+        let mut pending_undo: Option<bool> = None; // Some(reversed)
+        let mut pending_redo = false;
+        let mut toggle_undo_dir = false;
         let session = self.session_manager.active_session_mut();
+        let ekb = &self.config.keybindings.editor;
 
         match session.mode {
             SessionMode::Query => match self.active_window {
-                ActiveWindow::Editor => match (key.modifiers, key.code) {
-                    (KeyModifiers::CONTROL, KeyCode::Char('a')) => {
-                        session.editor_selection = None;
-                        session.editor.cursor_col = 0;
-                    }
-                    // Undo (Alt+Z) / redo (Alt+Shift+Z).
-                    (KeyModifiers::ALT, KeyCode::Char('z')) => {
-                        session.editor_selection = None;
-                        if !session.editor.undo() {
-                            session.set_status("Nothing to undo");
+                ActiveWindow::Editor => {
+                    use crate::db::session_manager::SqlEditor;
+                    if matches_any(&ekb.redo, key) {
+                        // Checked before undo_direct/undo so Alt+Shift+Z wins over Alt+Z.
+                        pending_redo = true;
+                    } else if matches_any(&ekb.undo_direct, key) {
+                        pending_undo = Some(false);
+                    } else if matches_any(&ekb.undo, key) {
+                        pending_undo = Some(prev_undo_reversed);
+                    } else if matches_any(&ekb.copy_region, key) {
+                        copy_region = true;
+                    } else if matches_any(&ekb.cancel_mark, key) {
+                        if session.editor_mark_active || session.editor_selection.is_some() {
+                            session.clear_selection();
+                            session.set_status("Mark cleared");
+                        } else if prev_was_undo && (session.editor.can_redo() || prev_undo_reversed)
+                        {
+                            toggle_undo_dir = true;
                         }
-                    }
-                    (KeyModifiers::ALT, KeyCode::Char('Z')) => {
-                        session.editor_selection = None;
-                        if !session.editor.redo() {
-                            session.set_status("Nothing to redo");
-                        }
-                    }
-                    // Emacs word jumps (don't clash with tab switching).
-                    (KeyModifiers::ALT, KeyCode::Char('b'))
-                    | (KeyModifiers::ALT, KeyCode::Char('B')) => {
-                        session.editor_selection = None;
-                        session.editor.move_word_left();
-                    }
-                    (KeyModifiers::ALT, KeyCode::Char('f'))
-                    | (KeyModifiers::ALT, KeyCode::Char('F')) => {
-                        session.editor_selection = None;
-                        session.editor.move_word_right();
-                    }
-                    (KeyModifiers::CONTROL, KeyCode::Char('e')) => {
-                        session.editor_selection = None;
-                        session.editor.cursor_col =
-                            session.editor.lines[session.editor.cursor_row].len();
-                    }
-                    (KeyModifiers::CONTROL, KeyCode::Char('k')) => {
-                        session.editor_selection = None;
-                        session.editor.kill_line();
-                    }
-                    (KeyModifiers::CONTROL, KeyCode::Char('u')) => {
-                        session.editor_selection = None;
+                    } else if matches_any(&ekb.kill_line, key) {
+                        session.clear_selection();
+                        pending_kill = Some((session.editor.kill_line(), false));
+                    } else if matches_any(&ekb.kill_word_forward, key) {
+                        session.clear_selection();
+                        pending_kill = Some((session.editor.kill_word_forward(), false));
+                    } else if matches_any(&ekb.kill_word_backward, key) {
+                        session.clear_selection();
+                        pending_kill = Some((session.editor.kill_word_backward(), true));
+                    } else if matches_any(&ekb.clear_line, key) {
+                        session.clear_selection();
                         session.editor.clear_line();
-                    }
-                    (KeyModifiers::CONTROL, KeyCode::Char('d')) => session.editor.delete(),
-                    (m, KeyCode::Char(c)) if m.is_empty() || m == KeyModifiers::SHIFT => {
-                        if !c.is_control() {
-                            // Typing replaces the drag-selection, like a GUI editor.
-                            session.delete_selection();
-                            session.editor.insert_char(c);
-                        }
-                    }
-                    (m, KeyCode::Backspace) if m.is_empty() || m == KeyModifiers::SHIFT => {
+                    } else if matches_any(&ekb.select_word_left, key) {
+                        session.move_editor_cursor(true, SqlEditor::move_word_left);
+                    } else if matches_any(&ekb.select_word_right, key) {
+                        session.move_editor_cursor(true, SqlEditor::move_word_right);
+                    } else if matches_any(&ekb.select_file_start, key) {
+                        session.move_editor_cursor(true, SqlEditor::move_to_start);
+                    } else if matches_any(&ekb.select_file_end, key) {
+                        session.move_editor_cursor(true, SqlEditor::move_to_end);
+                    } else if matches_any(&ekb.select_line_start, key) {
+                        session.move_editor_cursor(true, SqlEditor::move_to_line_start);
+                    } else if matches_any(&ekb.select_line_end, key) {
+                        session.move_editor_cursor(true, SqlEditor::move_to_line_end);
+                    } else if matches_any(&ekb.select_left, key) {
+                        session.move_editor_cursor(true, SqlEditor::move_left);
+                    } else if matches_any(&ekb.select_right, key) {
+                        session.move_editor_cursor(true, SqlEditor::move_right);
+                    } else if matches_any(&ekb.select_up, key) {
+                        session.move_editor_cursor(true, SqlEditor::move_up);
+                    } else if matches_any(&ekb.select_down, key) {
+                        session.move_editor_cursor(true, SqlEditor::move_down);
+                    } else if matches_any(&ekb.select_page_up, key) {
+                        session.move_editor_cursor(true, |ed| {
+                            for _ in 0..10 {
+                                ed.move_up();
+                            }
+                        });
+                    } else if matches_any(&ekb.select_page_down, key) {
+                        session.move_editor_cursor(true, |ed| {
+                            for _ in 0..10 {
+                                ed.move_down();
+                            }
+                        });
+                    } else if matches_any(&ekb.file_start, key) {
+                        session.move_editor_cursor(false, SqlEditor::move_to_start);
+                    } else if matches_any(&ekb.file_end, key) {
+                        session.move_editor_cursor(false, SqlEditor::move_to_end);
+                    } else if matches_any(&ekb.line_start, key) {
+                        session.move_editor_cursor(false, SqlEditor::move_to_line_start);
+                    } else if matches_any(&ekb.line_end, key) {
+                        session.move_editor_cursor(false, SqlEditor::move_to_line_end);
+                    } else if matches_any(&ekb.word_left, key) {
+                        session.move_editor_cursor(false, SqlEditor::move_word_left);
+                    } else if matches_any(&ekb.word_right, key) {
+                        session.move_editor_cursor(false, SqlEditor::move_word_right);
+                    } else if matches_any(&ekb.page_up, key) {
+                        session.move_editor_cursor(false, |ed| {
+                            for _ in 0..10 {
+                                ed.move_up();
+                            }
+                        });
+                    } else if matches_any(&ekb.page_down, key) {
+                        session.move_editor_cursor(false, |ed| {
+                            for _ in 0..10 {
+                                ed.move_down();
+                            }
+                        });
+                    } else if matches_any(&ekb.backspace, key) {
                         if !session.delete_selection() {
                             session.editor.backspace();
                         }
-                    }
-                    (m, KeyCode::Delete) if m.is_empty() || m == KeyModifiers::SHIFT => {
+                    } else if matches_any(&ekb.delete_char, key) {
                         if !session.delete_selection() {
                             session.editor.delete();
                         }
-                    }
-                    (m, KeyCode::Enter) if m.is_empty() || m == KeyModifiers::SHIFT => {
-                        session.delete_selection();
-                        session.editor.newline();
-                    }
-                    (m, KeyCode::Esc) if m.is_empty() => {
-                        session.editor_selection = None;
-                    }
-                    (_, KeyCode::Left) => {
-                        session.editor_selection = None;
-                        session.editor.move_left();
-                    }
-                    (_, KeyCode::Right) => {
-                        session.editor_selection = None;
-                        session.editor.move_right();
-                    }
-                    (_, KeyCode::Up) => {
-                        session.editor_selection = None;
-                        session.editor.move_up();
-                    }
-                    (_, KeyCode::Down) => {
-                        session.editor_selection = None;
-                        session.editor.move_down();
-                    }
-                    (_, KeyCode::Home) => {
-                        session.editor_selection = None;
-                        session.editor.cursor_col = 0;
-                    }
-                    (_, KeyCode::End) => {
-                        session.editor_selection = None;
-                        session.editor.cursor_col =
-                            session.editor.lines[session.editor.cursor_row].len();
-                    }
-                    (_, KeyCode::PageUp) => {
-                        session.editor_selection = None;
-                        for _ in 0..10 {
-                            session.editor.move_up();
+                    } else {
+                        match (key.modifiers, key.code) {
+                            (m, KeyCode::Char(c)) if m.is_empty() || m == KeyModifiers::SHIFT => {
+                                if !c.is_control() {
+                                    // Typing replaces the selection, like a GUI editor.
+                                    session.delete_selection();
+                                    session.editor.insert_char(c);
+                                }
+                            }
+                            (m, KeyCode::Enter) if m.is_empty() || m == KeyModifiers::SHIFT => {
+                                session.delete_selection();
+                                session.editor.newline();
+                            }
+                            (m, KeyCode::Esc) if m.is_empty() => {
+                                session.clear_selection();
+                            }
+                            (_, KeyCode::Left) => {
+                                session.move_editor_cursor(false, SqlEditor::move_left);
+                            }
+                            (_, KeyCode::Right) => {
+                                session.move_editor_cursor(false, SqlEditor::move_right);
+                            }
+                            (_, KeyCode::Up) => {
+                                session.move_editor_cursor(false, SqlEditor::move_up);
+                            }
+                            (_, KeyCode::Down) => {
+                                session.move_editor_cursor(false, SqlEditor::move_down);
+                            }
+                            _ => {}
                         }
                     }
-                    (_, KeyCode::PageDown) => {
-                        session.editor_selection = None;
-                        for _ in 0..10 {
-                            session.editor.move_down();
-                        }
-                    }
-                    _ => {}
-                },
+                }
                 ActiveWindow::Results => {
                     match key.code {
                         KeyCode::Down => {
@@ -3680,12 +3840,7 @@ impl App {
                         KeyCode::Esc => {
                             // First Esc clears an active table drag-selection
                             // (and stays in Results); next Esc goes to Editor.
-                            let had_selection = session
-                                .selected_table_text(
-                                    self.transpose_results,
-                                    self.differences_only,
-                                )
-                                .is_some();
+                            let had_selection = session.table_selection.is_some();
                             session.table_selection = None;
                             if !had_selection {
                                 self.active_window = ActiveWindow::Editor;
@@ -3721,6 +3876,35 @@ impl App {
             }
         }
 
+        if let Some((killed, prepend)) = pending_kill {
+            self.record_kill(killed, prepend, prev_was_kill);
+        }
+        if let Some(reversed) = pending_undo {
+            self.editor_undo(reversed);
+        }
+        if pending_redo {
+            self.editor_redo();
+        }
+        if toggle_undo_dir {
+            let next = !prev_undo_reversed;
+            self.last_was_undo = true;
+            self.emacs_undo_reversed = next;
+            self.session_manager.active_session_mut().set_status(if next {
+                "Undo reversed — next Ctrl+/ / Ctrl+_ / Ctrl+X u will redo"
+            } else {
+                "Undo direction restored"
+            });
+        }
+        if copy_region {
+            if self.copy_editor_selection() {
+                self.session_manager.active_session_mut().clear_selection();
+            } else {
+                let s = self.session_manager.active_session_mut();
+                s.clear_selection();
+                s.set_status("No active region");
+            }
+        }
+
         // Typing while the popup is open: recompute for the new prefix. The
         // catalog is never touched here; only the in-memory store is read.
         // Any other key (cursor movement, ...) closes the popup so its
@@ -3737,6 +3921,7 @@ impl App {
     /// Ctrl+Space (and Ctrl+@ / Ctrl+., which survive terminals that map the
     /// NUL byte differently) opens the completion popup. A bare NUL is also
     /// accepted because some terminals drop the Ctrl modifier for Ctrl+Space.
+    #[cfg(test)]
     fn is_completion_key(key: event::KeyEvent) -> bool {
         matches!(
             (key.modifiers, key.code),
@@ -3821,20 +4006,21 @@ impl App {
     fn suspend_to_shell(&mut self) {
         let mut stdout = io::stdout();
         if self.keyboard_enhanced {
-            let _ = execute!(stdout, crossterm::event::PopKeyboardEnhancementFlags);
+            let _ = queue!(stdout, crossterm::event::PopKeyboardEnhancementFlags);
         }
-        let _ = execute!(
+        let _ = write_disable_mouse(&mut stdout);
+        let _ = queue!(
             stdout,
             LeaveAlternateScreen,
-            crossterm::event::DisableMouseCapture,
             crossterm::event::DisableBracketedPaste,
             crossterm::cursor::Show
         );
+        let _ = stdout.flush();
         let _ = disable_raw_mode();
         raise_sigtstp();
         // Resumed via `fg`: re-enter TUI state and force a full repaint.
         let _ = enable_raw_mode();
-        let _ = execute!(
+        let _ = queue!(
             stdout,
             EnterAlternateScreen,
             crossterm::event::EnableBracketedPaste,
@@ -3843,16 +4029,18 @@ impl App {
         // Respect the user's Alt+M choice: a suspended session must not
         // silently turn mouse capture back on behind their back.
         if self.mouse_capture {
-            let _ = execute!(stdout, crossterm::event::EnableMouseCapture);
+            let _ = write_enable_mouse(&mut stdout);
         }
         if self.keyboard_enhanced {
-            let _ = execute!(
+            let _ = queue!(
                 stdout,
                 crossterm::event::PushKeyboardEnhancementFlags(
                     crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                        | crossterm::event::KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS,
                 ),
             );
         }
+        let _ = stdout.flush();
         self.needs_clear = true;
     }
 
@@ -4659,7 +4847,17 @@ impl App {
             }
             KeyCode::Enter => {
                 if let Some(stmt) = session.query_history.get(session.history_cursor).cloned() {
-                    session.editor.set_text(&stmt);
+                    if session.editor.file_path.is_some() {
+                        // A file is open: insert at the cursor (splitting the
+                        // current line or replacing any active selection)
+                        // instead of overwriting the whole file.
+                        let normalized = normalize_paste(&stmt);
+                        session.delete_selection();
+                        session.editor.insert_str(&normalized);
+                    } else {
+                        session.clear_selection();
+                        session.editor.set_text(&stmt);
+                    }
                     session.mode = SessionMode::Query;
                     self.active_window = ActiveWindow::Editor;
                 }
@@ -6344,6 +6542,9 @@ impl App {
                 // Pin scroll offsets into the loaded data every frame: keys
                 // and wheel only grow them, so overscroll would otherwise
                 // make the opposite direction feel dead (in any format).
+                self.session_manager
+                    .active_session_mut()
+                    .refresh_transpose_cache(self.transpose_results, self.differences_only);
                 self.clamp_result_scroll();
                 // Fresh table geometry from this frame's render (for mouse
                 // hit-testing); stored after the last `session` use below.
@@ -7018,6 +7219,7 @@ mod tests {
             mouse_capture: true,
             env_color: None,
             saved_connections: Vec::new(),
+            keybindings: crate::cli::Keybindings::default(),
         };
         App::new(config, SessionManager::new()).expect("app")
     }
@@ -8275,5 +8477,250 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn editor_file_bounds_mark_region_and_kills() {
+        let mut app = test_app();
+        app.show_startup_help = false;
+        app.clipboard = None;
+        app.session_manager
+            .active_session_mut()
+            .editor
+            .set_text("select alpha, beta\nfrom dual\nwhere id = 1");
+
+        // Ctrl+End / Ctrl+Home and Alt+> / Alt+<.
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::End));
+        {
+            let ed = &app.session_manager.active_session().editor;
+            assert_eq!((ed.cursor_row, ed.cursor_col), (2, "where id = 1".len()));
+        }
+        app.handle_key(key(KeyModifiers::ALT | KeyModifiers::SHIFT, KeyCode::Char('<')));
+        {
+            let ed = &app.session_manager.active_session().editor;
+            assert_eq!((ed.cursor_row, ed.cursor_col), (0, 0));
+        }
+        app.handle_key(key(KeyModifiers::ALT, KeyCode::Char('>')));
+        assert_eq!(app.session_manager.active_session().editor.cursor_row, 2);
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Home));
+        assert_eq!(app.session_manager.active_session().editor.cursor_row, 0);
+
+        // Set mark with Ctrl+X Space, move across "select alpha", copy with Alt+W.
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('x')));
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Char(' ')));
+        assert!(app.session_manager.active_session().editor_mark_active);
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Right));
+        app.handle_key(key(KeyModifiers::ALT, KeyCode::Char('f')));
+        assert_eq!(
+            app.session_manager.active_session().selected_text().as_deref(),
+            Some("select alpha, ")
+        );
+        app.handle_key(key(KeyModifiers::ALT, KeyCode::Char('w')));
+        assert!(!app.session_manager.active_session().editor_mark_active);
+        assert!(app.session_manager.active_session().editor_selection.is_none());
+        assert_eq!(app.copy_buffer, "select alpha, ");
+
+        // Ctrl+X m sets mark; Ctrl+G clears it.
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('x')));
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Char('m')));
+        assert!(app.session_manager.active_session().editor_mark_active);
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Right));
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('g')));
+        assert!(!app.session_manager.active_session().editor_mark_active);
+        assert!(app.session_manager.active_session().editor_selection.is_none());
+
+        // Shift+selection and typing/Backspace replacement.
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Home));
+        app.handle_key(key(KeyModifiers::SHIFT, KeyCode::Right));
+        app.handle_key(key(KeyModifiers::SHIFT, KeyCode::Right));
+        app.handle_key(key(KeyModifiers::SHIFT, KeyCode::Right));
+        app.handle_key(key(KeyModifiers::SHIFT, KeyCode::Right));
+        app.handle_key(key(KeyModifiers::SHIFT, KeyCode::Right));
+        app.handle_key(key(KeyModifiers::SHIFT, KeyCode::Right));
+        assert_eq!(
+            app.session_manager.active_session().selected_text().as_deref(),
+            Some("select")
+        );
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Char('X')));
+        assert_eq!(
+            app.session_manager.active_session().editor.lines[0],
+            "X alpha, beta"
+        );
+        app.handle_key(key(KeyModifiers::SHIFT, KeyCode::End));
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Backspace));
+        assert_eq!(app.session_manager.active_session().editor.lines[0], "X");
+
+        // Consecutive Ctrl+K kills append to copy_buffer and paste back with Ctrl+V.
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Home));
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('k')));
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('k')));
+        assert_eq!(app.copy_buffer, "X\n");
+        assert_eq!(
+            app.session_manager.active_session().editor.lines[0],
+            "from dual"
+        );
+        // Paste back at start.
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('v')));
+        assert_eq!(app.session_manager.active_session().editor.lines[0], "X");
+        assert_eq!(
+            app.session_manager.active_session().editor.lines[1],
+            "from dual"
+        );
+
+        // Consecutive Alt+K (kill word forward) appends; Alt+Backspace prepends.
+        app.session_manager
+            .active_session_mut()
+            .editor
+            .set_text("one two three four");
+        app.handle_key(key(KeyModifiers::ALT, KeyCode::Char('k')));
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Delete));
+        assert_eq!(app.copy_buffer, "one two");
+        assert_eq!(
+            app.session_manager.active_session().editor.lines[0],
+            " three four"
+        );
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::End));
+        app.handle_key(key(KeyModifiers::ALT, KeyCode::Backspace));
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Backspace));
+        assert_eq!(app.copy_buffer, "three four");
+        assert_eq!(app.session_manager.active_session().editor.lines[0], " ");
+    }
+
+    #[test]
+    fn emacs_undo_redo_and_ctrl_g_reversal() {
+        let mut app = test_app();
+        app.show_startup_help = false;
+        app.clipboard = None;
+
+        // Type 'a', 'b', 'c'.
+        for c in ['a', 'b', 'c'] {
+            app.handle_key(key(KeyModifiers::NONE, KeyCode::Char(c)));
+        }
+        assert_eq!(app.session_manager.active_session().editor.lines[0], "abc");
+
+        // Ctrl+/ undoes 'c', Ctrl+_ undoes 'b', Ctrl+X u undoes 'a'.
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('/')));
+        assert_eq!(app.session_manager.active_session().editor.lines[0], "ab");
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('_')));
+        assert_eq!(app.session_manager.active_session().editor.lines[0], "a");
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('x')));
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Char('u')));
+        assert_eq!(app.session_manager.active_session().editor.lines[0], "");
+
+        // Ctrl+G right after undo reverses direction so Ctrl+X u and Ctrl+/ redo.
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('g')));
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('x')));
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Char('u')));
+        assert_eq!(app.session_manager.active_session().editor.lines[0], "a");
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('/')));
+        assert_eq!(app.session_manager.active_session().editor.lines[0], "ab");
+
+        // Explicit redo via Ctrl+?, Ctrl+Alt+_, Ctrl+X U.
+        app.handle_key(key(KeyModifiers::CONTROL | KeyModifiers::SHIFT, KeyCode::Char('?')));
+        assert_eq!(app.session_manager.active_session().editor.lines[0], "abc");
+
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('/')));
+        assert_eq!(app.session_manager.active_session().editor.lines[0], "ab");
+        app.handle_key(key(
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+            KeyCode::Char('_'),
+        ));
+        assert_eq!(app.session_manager.active_session().editor.lines[0], "abc");
+
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('/')));
+        assert_eq!(app.session_manager.active_session().editor.lines[0], "ab");
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('x')));
+        app.handle_key(key(KeyModifiers::SHIFT, KeyCode::Char('U')));
+        assert_eq!(app.session_manager.active_session().editor.lines[0], "abc");
+    }
+
+    #[test]
+    fn custom_keybindings_override_defaults() {
+        let mut app = test_app();
+        app.show_startup_help = false;
+        app.clipboard = None;
+        let (kb, warnings) = crate::cli::Keybindings::from_yaml_str(
+            r#"
+global:
+  quit: "Alt+Q"
+editor:
+  kill_line: "Ctrl+L"
+  clear_line: "none"
+"#,
+        );
+        assert!(warnings.is_empty());
+        app.config.keybindings = kb;
+
+        app.session_manager
+            .active_session_mut()
+            .editor
+            .set_text("hello world");
+        app.session_manager.active_session_mut().editor.cursor_col = 5;
+
+        // Old Ctrl+K and disabled Ctrl+U no longer fire.
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('k')));
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('u')));
+        assert_eq!(
+            app.session_manager.active_session().editor.lines[0],
+            "hello world"
+        );
+
+        // New Ctrl+L kills to EOL.
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('l')));
+        assert_eq!(
+            app.session_manager.active_session().editor.lines[0],
+            "hello"
+        );
+
+        // Old Ctrl+Q does not quit; new Alt+Q arms then quits (buffer is dirty).
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('q')));
+        assert!(!app.should_quit);
+        assert!(app.pending_quit.is_none());
+        app.handle_key(key(KeyModifiers::ALT, KeyCode::Char('q')));
+        assert!(app.pending_quit.is_some());
+        app.handle_key(key(KeyModifiers::ALT, KeyCode::Char('q')));
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn history_enter_inserts_at_cursor_when_file_open_and_replaces_when_scratch() {
+        let mut app = test_app();
+        app.show_startup_help = false;
+
+        // 1. Scratch buffer (no file_path): Enter replaces the whole editor.
+        {
+            let s = app.session_manager.active_session_mut();
+            s.editor.set_text("OLD SQL");
+            s.query_history = vec!["SELECT 42".into()];
+            s.history_cursor = 0;
+        }
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::F(3)));
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Enter));
+        assert_eq!(app.session_manager.active_session().editor.text(), "SELECT 42");
+
+        // 2. Open file (file_path is Some): Enter inserts at cursor without
+        // overwriting the rest of the file (single undoable edit).
+        {
+            let s = app.session_manager.active_session_mut();
+            s.editor
+                .load_file_text(std::path::PathBuf::from("/tmp/example.sql"), "SELECT  FROM dual;");
+            s.editor.cursor_row = 0;
+            s.editor.cursor_col = 7; // between the two spaces
+            s.query_history = vec!["a,\nb".into()];
+            s.history_cursor = 0;
+        }
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::F(3)));
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Enter));
+        {
+            let s = app.session_manager.active_session();
+            assert_eq!(s.mode, SessionMode::Query);
+            assert_eq!(s.editor.text(), "SELECT a,\nb FROM dual;");
+            assert_eq!((s.editor.cursor_row, s.editor.cursor_col), (1, 1));
+        }
+        assert!(app.session_manager.active_session_mut().editor.undo());
+        assert_eq!(
+            app.session_manager.active_session().editor.text(),
+            "SELECT  FROM dual;"
+        );
     }
 }

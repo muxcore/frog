@@ -1,4 +1,6 @@
 pub mod dotenv;
+pub mod keybindings;
+pub use keybindings::Keybindings;
 
 use crate::db::DbType;
 use clap::Parser;
@@ -49,6 +51,7 @@ descriptor belongs to its backend (switching backend drops its host/port).\n\
 \n\
   Other:\n\
     FROG_CONFIG=~/.config/frog/prod.yml  FROG_MAX_ROWS=1000  FROG_NO_AUTOCOMMIT=true\n\
+    FROG_KEYBINDINGS=~/.config/frog/keybindings.yml (--keybindings; default template shipped in release zip)\n\
     -c/--connection NAME (FROG_CONNECTION): saved entry from config.yml connections[]\n\
     FROG_SESSION_REFRESH_SECS=60 (F2 auto-refresh, seconds; 0 = manual only)\n\
     FROG_CLIPBOARD_CMD='clip.exe' (custom copy helper; auto-detected on WSL/Windows)\n\
@@ -85,6 +88,11 @@ pub struct CliArgs {
 
     #[arg(short = 'f', long, env = "FROG_CONFIG")]
     pub config_file: Option<PathBuf>,
+
+    /// Path to a custom keybindings YAML file (default: ~/.config/frog/keybindings.yml).
+    /// A commented template filled with all defaults (`keybindings.yml`) is included in the release zip.
+    #[arg(long = "keybindings", env = "FROG_KEYBINDINGS")]
+    pub keybindings_file: Option<PathBuf>,
 
     /// Saved connection to use from `config.yml` `connections[]` (by `name`).
     #[arg(short = 'c', long, env = "FROG_CONNECTION")]
@@ -205,6 +213,7 @@ pub struct Config {
     pub mouse_capture: bool,
     pub env_color: Option<ratatui::style::Color>,
     pub saved_connections: Vec<ConnectionEntry>,
+    pub keybindings: Keybindings,
 }
 
 /// Parse an environment color name or `#RRGGBB` hex string into a ratatui `Color`.
@@ -517,6 +526,9 @@ impl Config {
             .unwrap_or_default();
         saved_connections.extend(extra_saved);
 
+        // Security: like `FROG_CONFIG`, `FROG_KEYBINDINGS` is never read from `./.env`.
+        let keybindings = Keybindings::load(args.keybindings_file.as_deref());
+
         Config {
             connection,
             ui,
@@ -528,6 +540,7 @@ impl Config {
             mouse_capture,
             env_color,
             saved_connections,
+            keybindings,
         }
     }
 

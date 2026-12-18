@@ -78,6 +78,8 @@ pub fn oracle_preview_select(
             if t.contains("CLOB") {
                 // DBMS_LOB.SUBSTR works on CLOB/NCLOB without materializing the LOB.
                 format!("DBMS_LOB.SUBSTR({}, 1000, 1) AS {}", q, q)
+            } else if t.contains("BLOB") {
+                format!("RAWTOHEX(DBMS_LOB.SUBSTR({}, 500, 1)) AS {}", q, q)
             } else if t.contains("LONG") || t.contains("XMLTYPE") || t == "XML" {
                 format!("SUBSTR({}, 1, 1000) AS {}", q, q)
             } else {
@@ -768,7 +770,13 @@ impl OracleConnection {
         max_rows: usize,
         skip_column: Option<&str>,
     ) -> Result<QueryData, oracle::Error> {
-        let mut stmt = this.conn.statement(sql).build()?;
+        let batch = (max_rows.saturating_add(2)).clamp(1, 1000) as u32;
+        let mut stmt = this
+            .conn
+            .statement(sql)
+            .prefetch_rows(batch)
+            .fetch_array_size(batch)
+            .build()?;
         let rows = stmt.query(&[])?;
 
         let col_info = rows.column_info();
@@ -859,7 +867,12 @@ impl OracleConnection {
               AND s.sid != SYS_CONTEXT('USERENV', 'SID')
             ORDER BY s.logon_time DESC
         "#;
-        let mut stmt = self.conn.statement(sql).build()?;
+        let mut stmt = self
+            .conn
+            .statement(sql)
+            .prefetch_rows(200)
+            .fetch_array_size(200)
+            .build()?;
         let rows = stmt.query(&[])?;
         let mut sessions = Vec::new();
 
@@ -1015,6 +1028,8 @@ impl OracleConnection {
         let mut stmt = self
             .conn
             .statement("SELECT USERNAME FROM ALL_USERS ORDER BY USERNAME")
+            .prefetch_rows(500)
+            .fetch_array_size(500)
             .build()
             .map_err(|e| anyhow::anyhow!("{}", e))?;
         let rows = stmt.query(&[]).map_err(|e| anyhow::anyhow!("{}", e))?;
@@ -1041,6 +1056,8 @@ impl OracleConnection {
         let mut stmt = self
             .conn
             .statement(sql)
+            .prefetch_rows(16)
+            .fetch_array_size(16)
             .build()
             .map_err(|e| anyhow::anyhow!("{}", e))?;
         let owned = schema.to_string();
@@ -1118,6 +1135,8 @@ impl OracleConnection {
         let mut stmt = self
             .conn
             .statement(sql)
+            .prefetch_rows(500)
+            .fetch_array_size(500)
             .build()
             .map_err(|e| anyhow::anyhow!("{}", e))?;
         let rows = stmt
@@ -1145,6 +1164,8 @@ impl OracleConnection {
         let mut stmt = self
             .conn
             .statement(sql)
+            .prefetch_rows(32)
+            .fetch_array_size(32)
             .build()
             .map_err(|e| anyhow::anyhow!("{}", e))?;
         let owned = schema.to_string();
@@ -1299,6 +1320,8 @@ impl OracleConnection {
         let mut stmt = self
             .conn
             .statement(sql)
+            .prefetch_rows(1000)
+            .fetch_array_size(1000)
             .build()
             .map_err(|e| anyhow::anyhow!("{}", e))?;
         let owned = schema.to_string();
@@ -1976,6 +1999,8 @@ impl OracleConnection {
         let mut stmt = self
             .conn
             .statement(sql)
+            .prefetch_rows(100)
+            .fetch_array_size(100)
             .build()
             .map_err(|e| anyhow::anyhow!("{}", e))?;
         let owned = schema.to_string();
@@ -2045,9 +2070,12 @@ impl OracleConnection {
             sql.push_str(" AND UPPER(OBJECT_NAME) LIKE UPPER(:2) ESCAPE '\\'");
         }
         sql.push_str(&format!(" ORDER BY OBJECT_NAME) WHERE ROWNUM <= {}", cap));
+        let batch = cap.clamp(1, 1000) as u32;
         let mut stmt = self
             .conn
             .statement(&sql)
+            .prefetch_rows(batch)
+            .fetch_array_size(batch)
             .build()
             .map_err(|e| anyhow::anyhow!("{}", e))?;
         let owner = schema.to_string();
@@ -2150,6 +2178,8 @@ impl OracleConnection {
             let mut stmt = self
                 .conn
                 .statement(&sql)
+                .prefetch_rows(1000)
+                .fetch_array_size(1000)
                 .build()
                 .map_err(|e| anyhow::anyhow!("{}", e))?;
             let rows = stmt.query(&params).map_err(|e| anyhow::anyhow!("{}", e))?;
@@ -2191,6 +2221,8 @@ impl OracleConnection {
         let mut stmt = self
             .conn
             .statement(sql)
+            .prefetch_rows(32)
+            .fetch_array_size(32)
             .build()
             .map_err(|e| anyhow::anyhow!("{}", e))?;
         let owned = schema.to_string();

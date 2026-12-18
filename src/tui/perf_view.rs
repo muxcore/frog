@@ -718,21 +718,24 @@ fn render_telemetry_strip(
             .split(area)
     };
 
-    let snap = sess.perf_snapshot.clone().unwrap_or_default();
-    let has_snap = sess.perf_snapshot.is_some();
+    let default_snap = PerfSnapshot::default();
+    let (snap, has_snap) = match sess.perf_snapshot.as_ref() {
+        Some(s) => (s, true),
+        None => (&default_snap, false),
+    };
 
     // --- Card 1: Sessions & Activity Sparkline ---
-    render_sessions_card(sess, &snap, has_snap, f, cards[0]);
+    render_sessions_card(sess, snap, has_snap, f, cards[0]);
 
     // --- Card 2: Locks & Contention ---
-    render_locks_card(sess, &snap, has_snap, db_type, f, cards[1]);
+    render_locks_card(sess, snap, has_snap, db_type, f, cards[1]);
 
     if cards.len() >= 4 {
         // --- Card 3: Active Wait Profile Stacked Bar ---
-        render_waits_card(&snap, has_snap, f, cards[2]);
+        render_waits_card(snap, has_snap, f, cards[2]);
 
         // --- Card 4: Memory & Cache Efficiency ---
-        render_memory_card(&snap, has_snap, sess.perf_snapshot_error.as_deref(), f, cards[3]);
+        render_memory_card(snap, has_snap, sess.perf_snapshot_error.as_deref(), f, cards[3]);
     }
 }
 
@@ -746,7 +749,7 @@ fn render_sessions_card(
     let live_tag = if sess.perf_loading {
         "⟳"
     } else if sess.perf_auto_refresh {
-        "● LIVE 5s"
+        "● LIVE 30s"
     } else {
         "○ manual"
     };
@@ -1557,7 +1560,7 @@ mod tests {
         {
             let sess = &mut sm.sessions[0];
             sess.is_connected = true;
-            let snap = PerfSnapshot {
+            let mut snap = PerfSnapshot {
                 total_sessions: 40,
                 active_sessions: 8,
                 idle_in_tx_sessions: 0,
@@ -1569,9 +1572,13 @@ mod tests {
                 mem_total_mb: Some(2048.0),
                 mem_detail: "SGA 1200M · PGA 336M".into(),
                 wait_breakdown: vec![("CPU".into(), 5), ("User I/O".into(), 3)],
+                io_read_bytes_total: None,
+                io_write_bytes_total: None,
+                io_read_bytes_per_sec: None,
+                io_write_bytes_per_sec: None,
                 elapsed_ms: 9,
             };
-            sess.perf_history.record(&snap);
+            sess.perf_history.record(&mut snap);
             sess.perf_snapshot = Some(snap);
             sess.perf_cursor = 1; // Top CPU Consuming Sessions
             sess.perf_results.insert(

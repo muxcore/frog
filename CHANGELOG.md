@@ -2,6 +2,75 @@
 
 All notable changes to frog are documented here.
 
+## [0.19.0] - 2026-12-18
+
+### Added
+- Customizable keybindings via `keybindings.yml` (`~/.config/frog/keybindings.yml`
+  or `.yaml`, or `--keybindings <PATH>` / `FROG_KEYBINDINGS`). A fully
+  commented default template (`keybindings.yml`) is bundled inside each
+  release `.zip` (`dist/frog-<arch>.zip`), documented in `frog --help`, and
+  referenced in the `F1` help screen. Supports `global`, `query`, `ctrl_x`,
+  and `editor` sections, single strings or lists, and `"none"` / `[]` to
+  disable actions.
+- Emacs-style editor navigation, region marking, kills, and undo/redo:
+  - File bounds: `Ctrl+Home` / `Alt+<` (start) and `Ctrl+End` / `Alt+>` (end),
+    with `REPORT_ALTERNATE_KEYS` enabled under Kitty keyboard protocol plus
+    `Alt+Shift+,` / `Alt+Shift+.` fallbacks.
+  - Persistent Emacs mark: `Ctrl+X Space` / `Ctrl+X m` (move to extend
+    region), `Shift+` movement selection, `Alt+W` copy region & clear mark,
+    `Ctrl+G` cancel mark, and `Backspace`/`Delete`/typing replacement.
+    Selection highlight now also renders in `Mouse:OFF` (no-gutter) mode.
+  - Kills saved to clipboard/copy buffer with consecutive accumulation:
+    `Ctrl+K` (kill line), `Alt+K` / `Ctrl+Delete` / `Alt+Delete` (kill word
+    forward), and `Alt+Backspace` / `Ctrl+Backspace` (kill word backward).
+  - Undo/redo: `Ctrl+/` / `Ctrl+_` / `Ctrl+X u` (undo, including `0x1F`
+    `Ctrl+7` decoding in `crossterm`), `Ctrl+?` / `Ctrl+Alt+_` / `Ctrl+X U`
+    (redo), and classic Emacs `Ctrl+G` undo-direction reversal.
+- Disk I/O throughput fields and sparkline series (`io_read_bytes_per_sec`,
+  `io_write_bytes_per_sec`, `io_total_kbps_series`) in `PerfSnapshot` /
+  `PerfHistory`.
+
+### Changed
+- `F3` SQL History `Enter` now inserts the selected statement at the current
+  cursor position (as a single undoable edit, replacing any active selection)
+  when a file is open, instead of overwriting the whole file. Scratch buffers
+  still replace editor text as before.
+- `scripts/release.sh` now builds and uploads `dist/frog-<arch>.zip` bundles
+  containing both `frog-<arch>` and `keybindings.yml` alongside the `.gz`
+  binaries.
+- Updated stale `F6` performance auto-refresh labels from `5s` to `30s`.
+
+### Performance
+- Eliminated unconditional 20 Hz idle redraws with dirty-flag tracking
+  (`dirty` / `ui_dirty` / `has_pending_work`), relaxing idle polling to
+  200 ms.
+- Dropped `?1003h` mouse hover tracking (keeping `?1000h`, `?1002h`,
+  `?1006h`) and ignored `Moved` events so mouse hover no longer floods SSH
+  with redraws or splits unbracketed paste bursts.
+- Wrapped stdout in a 64 KB `BufWriter`, added synchronized output
+  (`BeginSynchronizedUpdate` / `EndSynchronizedUpdate`), fixed double
+  `needs_clear` repaints on resize/resume, batched terminal mode changes via
+  `queue!`, skipped the Kitty keyboard probe over SSH/non-Kitty `$TERM`s,
+  coalesced unbracketed paste bursts across non-key events, and lowered
+  `MAX_OSC52_BYTES` to `74_994` (~100 KB base64).
+- Routed paginatable initial queries through `execute_query_paged(sql, 0,
+  initial_limit)` so Postgres no longer buffers unbounded tables on page 1.
+- Moved `conn.cancel_query()` and stale `conn.close()` off the UI thread and
+  allowed `Esc`/`Ctrl+C` to cancel active `paging` fetches.
+- Configured Oracle `.prefetch_rows(...)` / `.fetch_array_size(...)` across
+  queries and catalog scans, switched hot Postgres queries to 1-RTT
+  `query_typed()`, and set Linux `tcp_user_timeout(30s)`.
+- Added 200 ms debounce + `explorer_latest_seq` stale-skip for `F12` DB
+  Explorer detail loads, and capped `BLOB`, `BYTEA`, and `CHARACTER VARYING`
+  in preview SQL.
+- Cached `SqlEditor::current_statement_rows`, `max_line_width`, transposed
+  `QueryRow` (`refresh_transpose_cache`), and `help_lines()`; switched
+  `undo_stack` to `VecDeque` with pre-clone dedup, `insert_str` to `O(N)`
+  `Vec::splice`, `explorer_visible_rows` ancestor marking to `O(N)`, editor
+  selection rendering to ≤3 slice spans, and added zero-alloc fast paths for
+  `clean_cell_cow`, ASCII case-insensitive search, `dired` sorting/extension
+  checks, and capped startup history loading.
+
 ## [0.18.0] - 2026-12-14
 
 ### Added

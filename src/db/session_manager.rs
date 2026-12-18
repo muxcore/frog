@@ -126,6 +126,15 @@ pub fn load_history() -> Vec<String> {
     parse_history_contents(&contents)
 }
 
+fn load_history_capped(max: usize) -> Vec<String> {
+    let mut h = load_history();
+    if h.len() > max {
+        let excess = h.len() - max;
+        h.drain(0..excess);
+    }
+    h
+}
+
 fn ensure_history_parent(path: &Path) {
     let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return;
@@ -372,8 +381,13 @@ pub struct SqlEditor {
     /// (every mutating method funnels through it) and in `undo`/`redo`;
     /// cleared by `load_file_text` / `mark_saved` / `new_file`.
     pub dirty: bool,
-    undo_stack: Vec<(Vec<String>, usize, usize)>,
+    undo_stack: std::collections::VecDeque<(Vec<String>, usize, usize)>,
     redo_stack: Vec<(Vec<String>, usize, usize)>,
+    /// Monotonic counter bumped on every edit; keys cached statement bounds and
+    /// max display width so idle/unchanged frames don't re-scan the whole file.
+    edit_version: u64,
+    cached_stmt_rows: std::cell::Cell<Option<(u64, usize, usize, usize, Option<(usize, usize)>)>>,
+    cached_max_width: std::cell::Cell<Option<(u64, usize, usize, usize)>>,
 }
 
 /// Rectangular cell selection in the result table. Row endpoints are
@@ -478,28 +492,40 @@ impl SqlEditor {
             col_offset: 0,
             file_path: None,
             dirty: false,
-            undo_stack: Vec::new(),
+            undo_stack: std::collections::VecDeque::new(),
             redo_stack: Vec::new(),
+            edit_version: 0,
+            cached_stmt_rows: std::cell::Cell::new(None),
+            cached_max_width: std::cell::Cell::new(None),
         }
     }
 
     fn push_undo(&mut self) {
-        // Coalesce keystroke undo: cap history at 100 snapshots.
-        let snap = (self.lines.clone(), self.cursor_row, self.cursor_col);
-        if self.undo_stack.last().is_some_and(|s| s == &snap) {
+        // Check for duplicate before cloning the entire buffer; cap at 100
+        // snapshots using VecDeque::pop_front (O(1) instead of Vec::remove(0)).
+        if self.undo_stack.back().is_some_and(|(l, r, c)| {
+            *r == self.cursor_row && *c == self.cursor_col && l == &self.lines
+        }) {
             return;
         }
-        self.undo_stack.push(snap);
+        self.undo_stack
+            .push_back((self.lines.clone(), self.cursor_row, self.cursor_col));
         if self.undo_stack.len() > 100 {
-            self.undo_stack.remove(0);
+            self.undo_stack.pop_front();
         }
         self.redo_stack.clear();
         self.dirty = true;
+        self.edit_version = self.edit_version.wrapping_add(1);
     }
 
-    /// Undo the last edit (Alt+Z). Returns true when something changed.
+    /// Whether there is at least one undone edit available to redo.
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    /// Undo the last edit (Alt+Z / Ctrl+/ / Ctrl+_ / Ctrl+X u). Returns true when something changed.
     pub fn undo(&mut self) -> bool {
-        let Some((lines, row, col)) = self.undo_stack.pop() else {
+        let Some((lines, row, col)) = self.undo_stack.pop_back() else {
             return false;
         };
         self.redo_stack
@@ -512,6 +538,7 @@ impl SqlEditor {
         self.cursor_col = col;
         self.snap_cursor_to_char_boundary();
         self.dirty = true;
+        self.edit_version = self.edit_version.wrapping_add(1);
         true
     }
 
@@ -521,7 +548,7 @@ impl SqlEditor {
             return false;
         };
         self.undo_stack
-            .push((self.lines.clone(), self.cursor_row, self.cursor_col));
+            .push_back((self.lines.clone(), self.cursor_row, self.cursor_col));
         self.lines = lines;
         if self.lines.is_empty() {
             self.lines.push(String::new());
@@ -530,6 +557,7 @@ impl SqlEditor {
         self.cursor_col = col;
         self.snap_cursor_to_char_boundary();
         self.dirty = true;
+        self.edit_version = self.edit_version.wrapping_add(1);
         true
     }
 
@@ -550,6 +578,7 @@ impl SqlEditor {
         self.redo_stack.clear();
         self.file_path = Some(path);
         self.dirty = false;
+        self.edit_version = self.edit_version.wrapping_add(1);
     }
 
     /// Fresh scratch buffer (used by `:new` / `Ctrl+X Ctrl+N`): clears the
@@ -565,6 +594,7 @@ impl SqlEditor {
         self.redo_stack.clear();
         self.file_path = None;
         self.dirty = false;
+        self.edit_version = self.edit_version.wrapping_add(1);
     }
 
     /// Mark the buffer clean after a successful save (and optionally adopt
@@ -743,19 +773,39 @@ impl SqlEditor {
         }
         self.push_undo();
         self.snap_cursor_to_char_boundary();
-        for c in text.chars() {
-            if c == '\n' {
-                let tail = self.lines[self.cursor_row].split_off(self.cursor_col);
-                self.cursor_row += 1;
-                self.lines.insert(self.cursor_row, tail);
-                self.cursor_col = 0;
-            } else if c == '\t' {
-                self.lines[self.cursor_row].insert_str(self.cursor_col, "    ");
-                self.cursor_col += 4;
-            } else if !c.is_control() {
-                self.lines[self.cursor_row].insert(self.cursor_col, c);
-                self.cursor_col += c.len_utf8();
+        // O(N) insertion: split on '\n', sanitize each segment once, and
+        // splice middle lines in one Vec::splice instead of shifting per char/line.
+        let mut segments: Vec<String> = text
+            .split('\n')
+            .map(|seg| {
+                let mut out = String::with_capacity(seg.len());
+                for c in seg.chars() {
+                    if c == '\t' {
+                        out.push_str("    ");
+                    } else if !c.is_control() {
+                        out.push(c);
+                    }
+                }
+                out
+            })
+            .collect();
+        if segments.len() == 1 {
+            let seg = &segments[0];
+            self.lines[self.cursor_row].insert_str(self.cursor_col, seg);
+            self.cursor_col += seg.len();
+        } else {
+            let tail = self.lines[self.cursor_row].split_off(self.cursor_col);
+            let first = segments.remove(0);
+            self.lines[self.cursor_row].push_str(&first);
+            let last_added_len = segments.last().map_or(0, String::len);
+            if let Some(last) = segments.last_mut() {
+                last.push_str(&tail);
             }
+            let added = segments.len();
+            self.lines
+                .splice(self.cursor_row + 1..self.cursor_row + 1, segments);
+            self.cursor_row += added;
+            self.cursor_col = last_added_len;
         }
     }
 
@@ -813,26 +863,117 @@ impl SqlEditor {
         }
     }
 
-    pub fn kill_line(&mut self) {
-        self.push_undo();
+    /// Kill from cursor to end of line, or join with the next line when at EOL
+    /// (Emacs `kill-line` semantics). Returns the killed text (empty at EOF).
+    pub fn kill_line(&mut self) -> String {
         self.snap_cursor_to_char_boundary();
         if self.cursor_col < self.lines[self.cursor_row].len() {
-            self.lines[self.cursor_row].truncate(self.cursor_col);
+            self.push_undo();
+            self.lines[self.cursor_row].split_off(self.cursor_col)
         } else if self.cursor_row + 1 < self.lines.len() {
+            self.push_undo();
             let next_line = self.lines.remove(self.cursor_row + 1);
             self.lines[self.cursor_row].push_str(&next_line);
-        } else if self.lines.len() > 1 {
-            self.lines.remove(self.cursor_row);
-            if self.cursor_row >= self.lines.len() {
-                self.cursor_row = self.lines.len().saturating_sub(1);
+            "\n".to_string()
+        } else {
+            String::new()
+        }
+    }
+
+    /// Kill from cursor forward to the end of the next word (Emacs `kill-word`
+    /// semantics: skips non-word chars/newlines, then the word itself, stopping
+    /// before trailing whitespace/punctuation). Returns the killed text.
+    pub fn kill_word_forward(&mut self) -> String {
+        self.snap_cursor_to_char_boundary();
+        let start = (self.cursor_row, self.cursor_col);
+        let (mut r, mut c) = start;
+        // Step 1: skip separators (and newlines) forward.
+        loop {
+            let line = &self.lines[r];
+            if c < line.len() {
+                let ch = line[c..].chars().next().unwrap_or(' ');
+                if Self::is_word_char(ch) {
+                    break;
+                }
+                c += ch.len_utf8();
+            } else if r + 1 < self.lines.len() {
+                r += 1;
+                c = 0;
+            } else {
+                break;
             }
-            self.cursor_col = self.lines[self.cursor_row].len();
         }
-        if self.lines.is_empty() {
-            self.lines.push(String::new());
-            self.cursor_row = 0;
-            self.cursor_col = 0;
+        // Step 2: skip the word itself forward.
+        while c < self.lines[r].len() {
+            let ch = self.lines[r][c..].chars().next().unwrap_or(' ');
+            if !Self::is_word_char(ch) {
+                break;
+            }
+            c += ch.len_utf8();
         }
+        let end = (r, c);
+        if start == end {
+            return String::new();
+        }
+        let killed = self.text_range(start, end);
+        self.delete_range(start, end);
+        killed
+    }
+
+    /// Kill from cursor backward to the start of the previous word (Emacs
+    /// `backward-kill-word` semantics). Returns the killed text.
+    pub fn kill_word_backward(&mut self) -> String {
+        self.snap_cursor_to_char_boundary();
+        let end = (self.cursor_row, self.cursor_col);
+        self.move_word_left();
+        let start = (self.cursor_row, self.cursor_col);
+        // Restore cursor so the undo snapshot records the pre-kill position.
+        self.cursor_row = end.0;
+        self.cursor_col = end.1;
+        if start == end {
+            return String::new();
+        }
+        let killed = self.text_range(start, end);
+        self.delete_range(start, end);
+        killed
+    }
+
+    /// Return the text covered by `start..end` ((row, byte-col),
+    /// order-insensitive). Endpoints are clamped and floored to char boundaries.
+    pub fn text_range(&self, start: (usize, usize), end: (usize, usize)) -> String {
+        if self.lines.is_empty() || start == end {
+            return String::new();
+        }
+        let ((sr, sc), (er, ec)) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        let snap = |line: &str, mut col: usize| -> usize {
+            col = col.min(line.len());
+            while col > 0 && !line.is_char_boundary(col) {
+                col -= 1;
+            }
+            col
+        };
+        let last = self.lines.len() - 1;
+        let (sr, er) = (sr.min(last), er.min(last));
+        if sr == er {
+            let line = &self.lines[sr];
+            let (mut a, mut b) = (snap(line, sc), snap(line, ec));
+            if a > b {
+                std::mem::swap(&mut a, &mut b);
+            }
+            return line[a..b].to_string();
+        }
+        let mut parts = Vec::with_capacity(er - sr + 1);
+        for r in sr..=er {
+            let line = &self.lines[r];
+            let a = if r == sr { snap(line, sc) } else { 0 };
+            let b = if r == er { snap(line, ec) } else { line.len() };
+            parts.push(line[a.min(b)..b.max(a)].to_string());
+        }
+        parts.join("\n")
     }
 
     pub fn newline(&mut self) {
@@ -937,6 +1078,31 @@ impl SqlEditor {
         }
     }
 
+    pub fn move_to_start(&mut self) {
+        self.cursor_row = 0;
+        self.cursor_col = 0;
+    }
+
+    pub fn move_to_end(&mut self) {
+        if self.lines.is_empty() {
+            self.lines.push(String::new());
+        }
+        self.cursor_row = self.lines.len() - 1;
+        self.cursor_col = self.lines[self.cursor_row].len();
+    }
+
+    pub fn move_to_line_start(&mut self) {
+        self.cursor_col = 0;
+    }
+
+    pub fn move_to_line_end(&mut self) {
+        if self.lines.is_empty() {
+            self.lines.push(String::new());
+        }
+        self.cursor_row = self.cursor_row.min(self.lines.len() - 1);
+        self.cursor_col = self.lines[self.cursor_row].len();
+    }
+
     pub fn move_up(&mut self) {
         if self.cursor_row > 0 {
             self.cursor_row -= 1;
@@ -1037,8 +1203,47 @@ impl SqlEditor {
         stmts.last().map(|(_, _, t)| t.clone())
     }
 
+    /// Cached maximum display width (in terminal cells) across all lines.
+    pub fn max_line_width(&self) -> usize {
+        let total_bytes: usize = self.lines.iter().map(String::len).sum();
+        let key = (self.edit_version, self.lines.len(), total_bytes);
+        if let Some((v, n, b, w)) = self.cached_max_width.get() {
+            if (v, n, b) == key {
+                return w;
+            }
+        }
+        let w = self
+            .lines
+            .iter()
+            .map(|l| unicode_width::UnicodeWidthStr::width(l.as_str()))
+            .max()
+            .unwrap_or(0);
+        self.cached_max_width.set(Some((key.0, key.1, key.2, w)));
+        w
+    }
+
     /// Row range of the statement the cursor is in (for highlighting).
+    /// Cached per `(edit_version, line_count, total_bytes, cursor_row)`.
     pub fn current_statement_rows(&self) -> Option<(usize, usize)> {
+        let total_bytes: usize = self.lines.iter().map(String::len).sum();
+        let key = (
+            self.edit_version,
+            self.lines.len(),
+            total_bytes,
+            self.cursor_row,
+        );
+        if let Some((v, n, b, r, cached)) = self.cached_stmt_rows.get() {
+            if (v, n, b, r) == key {
+                return cached;
+            }
+        }
+        let res = self.compute_current_statement_rows();
+        self.cached_stmt_rows
+            .set(Some((key.0, key.1, key.2, key.3, res)));
+        res
+    }
+
+    fn compute_current_statement_rows(&self) -> Option<(usize, usize)> {
         let text = self.text();
         let off = self.cursor_char_offset();
         let stmts = Self::statements_with_ranges(&text);
@@ -1115,9 +1320,12 @@ pub struct Session {
     pub file_dir: PathBuf,
     /// Optional mg-style directory browser hosted inside the SQL editor pane (`Ctrl+X d` / `:dired`).
     pub dired: Option<crate::tui::dired::DiredState>,
-    /// Current mouse-drag text selection in the editor (None = no
-    /// selection). Copied to the clipboard on mouse release.
+    /// Current text selection in the editor (None = no selection). Created by
+    /// mouse-drag, Shift+motion, or an active Emacs mark (`Ctrl+X Space` / `Ctrl+X m`).
     pub editor_selection: Option<EditorSelection>,
+    /// Whether an Emacs-style persistent mark is active (`Ctrl+X Space` / `Ctrl+X m`).
+    /// While true, plain cursor motions extend `editor_selection` instead of clearing it.
+    pub editor_mark_active: bool,
     pub mode: SessionMode,
     pub pending_query: bool,
     /// True while a further page of the current result set is being fetched
@@ -1197,6 +1405,15 @@ pub struct Session {
     /// settles (`F2_SQL_DEBOUNCE_MS`), so fast scrolling issues one
     /// capped fetch instead of one full fetch per row.
     pub sql_debounce_until: Option<std::time::Instant>,
+    /// Debounce deadline for F12 explorer detail (preview/DDL) loads on cursor
+    /// move, so fast scrolling does not queue one WAN query per table.
+    pub explorer_debounce_until: Option<std::time::Instant>,
+    /// Latest F12 explorer detail request sequence; workers drop stale loads
+    /// after acquiring `exec_lock`.
+    pub explorer_latest_seq: Arc<std::sync::atomic::AtomicU64>,
+    /// Cached transposed/filtered `QueryRow` so `displayed_results` borrows it
+    /// with zero cloning across the multiple per-frame callers.
+    transpose_cache: Option<((usize, usize, usize, usize, bool), QueryRow)>,
     /// True while a background F2 EXPLAIN is running.
     pub plan_loading: bool,
     /// Monotonic request id for F2 EXPLAIN loads (stale responses dropped).
@@ -1440,6 +1657,14 @@ pub enum ExplorerMsg {
         name: String,
         kind: String,
         result: Result<String, String>,
+    },
+    /// Worker dropped a stale preview/DDL load after acquiring `exec_lock`.
+    Skipped {
+        sid: usize,
+        schema: String,
+        name: String,
+        kind: String,
+        req: Option<u64>,
     },
 }
 
@@ -1787,13 +2012,15 @@ impl Session {
     }
 
     /// Clear any status message whose TTL has elapsed.
-    pub fn tick_status(&mut self) {
+    pub fn tick_status(&mut self) -> bool {
         if let Some(since) = self.status_message_since {
             if since.elapsed() >= self.status_message_ttl {
                 self.status_message = None;
                 self.status_message_since = None;
+                return true;
             }
         }
+        false
     }
 
     /// Keep `history_cursor` clamped and inside a `visible_height`-row viewport.
@@ -1818,10 +2045,45 @@ impl Session {
         self.history_scroll = self.history_scroll.min(max_scroll);
     }
 
-    /// If an editor drag-selection exists, delete its text and park the
-    /// cursor at its start. Returns true when something was deleted.
-    /// Used for type/paste-replaces-selection and Backspace/Delete.
+    /// Clear any active editor selection and deactivate the Emacs mark.
+    pub fn clear_selection(&mut self) {
+        self.editor_selection = None;
+        self.editor_mark_active = false;
+    }
+
+    /// Move the editor cursor via `f`, extending the selection when `extend`
+    /// is true (Shift+motion) or `editor_mark_active` is set, and clearing
+    /// any selection otherwise.
+    pub fn move_editor_cursor(&mut self, extend: bool, f: impl FnOnce(&mut SqlEditor)) {
+        let old = (self.editor.cursor_row, self.editor.cursor_col);
+        f(&mut self.editor);
+        let new = (self.editor.cursor_row, self.editor.cursor_col);
+        if extend || self.editor_mark_active {
+            match self.editor_selection.as_mut() {
+                Some(sel) => {
+                    sel.cursor_row = new.0;
+                    sel.cursor_col = new.1;
+                }
+                None => {
+                    self.editor_selection = Some(EditorSelection {
+                        anchor_row: old.0,
+                        anchor_col: old.1,
+                        cursor_row: new.0,
+                        cursor_col: new.1,
+                    });
+                }
+            }
+        } else {
+            self.editor_selection = None;
+        }
+    }
+
+    /// If an editor selection exists, delete its text and park the cursor at
+    /// its start. Always deactivates the Emacs mark. Returns true when
+    /// something was deleted. Used for type/paste-replaces-selection and
+    /// Backspace/Delete.
     pub fn delete_selection(&mut self) -> bool {
+        self.editor_mark_active = false;
         let sel = match self.editor_selection.take() {
             Some(s) if !s.is_empty() => s,
             _ => return false,
@@ -1840,6 +2102,35 @@ impl Session {
     /// copy, search and mouse hit-testing all go through this so the
     /// transposed screen, clipboard and highlights agree. Error/empty
     /// results are always borrowed (nothing to transpose).
+    /// Refresh `transpose_cache` once per frame so `displayed_results` returns
+    /// a zero-copy `Cow::Borrowed` instead of cloning the full grid 2–3×/frame.
+    pub fn refresh_transpose_cache(&mut self, transpose: bool, differences_only: bool) {
+        if !transpose {
+            self.transpose_cache = None;
+            return;
+        }
+        let Some(qr) = self.results.last() else {
+            self.transpose_cache = None;
+            return;
+        };
+        if qr.is_error || qr.columns.is_empty() {
+            self.transpose_cache = None;
+            return;
+        }
+        let key = (
+            self.results.len(),
+            qr.total_fetched,
+            qr.byte_count,
+            qr.rows.len(),
+            differences_only,
+        );
+        if self.transpose_cache.as_ref().is_some_and(|(k, _)| *k == key) {
+            return;
+        }
+        let built = transpose_query_row_filtered(qr, differences_only);
+        self.transpose_cache = Some((key, built));
+    }
+
     pub fn displayed_results(
         &self,
         transpose: bool,
@@ -1848,6 +2139,18 @@ impl Session {
         let qr = self.results.last()?;
         if !transpose || qr.is_error || qr.columns.is_empty() {
             return Some(std::borrow::Cow::Borrowed(qr));
+        }
+        let key = (
+            self.results.len(),
+            qr.total_fetched,
+            qr.byte_count,
+            qr.rows.len(),
+            differences_only,
+        );
+        if let Some((k, cached)) = self.transpose_cache.as_ref() {
+            if *k == key {
+                return Some(std::borrow::Cow::Borrowed(cached));
+            }
         }
         Some(std::borrow::Cow::Owned(transpose_query_row_filtered(
             qr,
@@ -1958,7 +2261,11 @@ impl Session {
     }
 
     fn new(id: usize) -> Self {
-        let query_history = load_history();
+        let query_history = load_history_capped(1000);
+        Self::new_with_history(id, query_history)
+    }
+
+    fn new_with_history(id: usize, query_history: Vec<String>) -> Self {
         let history_cursor = query_history.len().saturating_sub(1);
         Self {
             id,
@@ -1979,6 +2286,7 @@ impl Session {
             file_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             dired: None,
             editor_selection: None,
+            editor_mark_active: false,
             mode: SessionMode::Query,
             pending_query: false,
             paging: false,
@@ -2012,6 +2320,9 @@ impl Session {
             sql_loading: false,
             sql_req: 0,
             sql_debounce_until: None,
+            explorer_debounce_until: None,
+            explorer_latest_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            transpose_cache: None,
             plan_loading: false,
             plan_req: 0,
             explorer_schemas: Vec::new(),
@@ -2249,6 +2560,8 @@ pub struct SessionManager {
     pub null_display: String,
     /// F2 session browser auto-refresh interval, seconds (default 180, 0 = manual only).
     pub session_refresh_secs: u64,
+    /// Set whenever a background poll/tick updates visible session state.
+    ui_dirty: bool,
 }
 
 impl Default for SessionManager {
@@ -2359,6 +2672,7 @@ impl SessionManager {
             max_rows: 1000,
             null_display: "(NULL)".into(),
             session_refresh_secs: 180,
+            ui_dirty: true,
         }
     }
 
@@ -2386,9 +2700,36 @@ impl SessionManager {
     }
 
     /// Expire any status messages whose TTL has elapsed (called each frame).
+    /// Consume and clear the background-state dirty flag.
+    pub fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.ui_dirty)
+    }
+
+    /// Whether any session has an in-flight background job, pending debounce,
+    /// or active status message that warrants a 50ms poll cadence instead of
+    /// a relaxed idle poll.
+    pub fn has_pending_work(&self) -> bool {
+        self.sessions.iter().any(|s| {
+            s.pending_query
+                || s.paging
+                || s.connecting
+                || s.session_list_loading
+                || s.sql_loading
+                || s.plan_loading
+                || s.ddl_loading
+                || s.perf_loading
+                || s.explorer_struct_pending > 0
+                || s.sql_debounce_until.is_some()
+                || s.explorer_debounce_until.is_some()
+                || s.status_message_since.is_some()
+        })
+    }
+
     pub fn tick_statuses(&mut self) {
         for sess in &mut self.sessions {
-            sess.tick_status();
+            if sess.tick_status() {
+                self.ui_dirty = true;
+            }
         }
     }
 
@@ -2481,7 +2822,10 @@ impl SessionManager {
 
     pub fn add_session(&mut self) -> usize {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let mut session = Session::new(id);
+        let mut session = Session::new_with_history(
+            id,
+            self.sessions[self.active_idx].query_history.clone(),
+        );
         session.conn_dialog = self.sessions[self.active_idx].conn_dialog.clone();
         session.env_color = self.sessions[self.active_idx].env_color;
         session.file_dir = self.sessions[self.active_idx].file_dir.clone();
@@ -2676,7 +3020,7 @@ impl SessionManager {
             sess.file_dir = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
         }
         sess.editor.load_file_text(path.clone(), &text);
-        sess.editor_selection = None;
+        sess.clear_selection();
         sess.completion = None;
         Ok(format!(
             "Opened '{}' ({} lines, {} bytes)",
@@ -2783,7 +3127,7 @@ impl SessionManager {
     pub fn editor_new_file(&mut self) {
         let sess = &mut self.sessions[self.active_idx];
         sess.editor.new_file();
-        sess.editor_selection = None;
+        sess.clear_selection();
         sess.completion = None;
     }
 
@@ -2960,7 +3304,12 @@ impl SessionManager {
                 .cloned();
             if let Some(conn) = conn_opt {
                 for (n, sql) in statements.iter().enumerate() {
-                    let result = conn.execute_query(sql, initial_limit);
+                    let result =
+                        if crate::db::connection::is_paginatable_query_for(conn.db_type(), sql) {
+                            conn.execute_query_paged(sql, 0, initial_limit)
+                        } else {
+                            conn.execute_query(sql, initial_limit)
+                        };
                     let was_cancelled = result.is_error
                         && result
                             .error_msg
@@ -3159,39 +3508,38 @@ impl SessionManager {
 
         match conn {
             Some(conn) => {
-                let result = conn.cancel_query();
-                match result {
-                    Ok(()) => {
-                        self.sessions[self.active_idx].status_message =
-                            Some("Query cancellation requested".into());
-                    }
-                    Err(e) => {
-                        self.sessions[self.active_idx].status_message =
-                            Some(format!("Cancel failed: {}", e));
-                    }
-                }
+                // Run cancel off the UI thread so Postgres TCP+TLS CancelToken
+                // or Oracle OCIBreak cannot stall the TUI on slow/dead links.
+                thread::spawn(move || {
+                    let _ = conn.cancel_query();
+                });
+                self.sessions[self.active_idx].set_status("Query cancellation requested");
             }
             None => {
-                self.sessions[self.active_idx].status_message =
-                    Some("Cannot cancel: not connected".into());
+                self.sessions[self.active_idx].set_status("Cannot cancel: not connected");
             }
         }
     }
 
     pub fn poll_conn_result(&mut self) {
         while let Ok((id, seq, outcome, name, connected_params)) = self.conn_result_rx.try_recv() {
+            self.ui_dirty = true;
             let Some(idx) = self.sessions.iter().position(|s| s.id == id) else {
-                // Session tab was closed while connecting: close the handle so
-                // the DB session does not leak.
+                // Session tab was closed while connecting: close the handle off
+                // the UI thread so OCILogoff cannot stall rendering.
                 if let Ok(conn) = outcome {
-                    let _ = conn.close();
+                    std::thread::spawn(move || {
+                        let _ = conn.close();
+                    });
                 }
                 continue;
             };
             if self.sessions[idx].conn_seq != seq {
                 // Superseded by a newer connect attempt on this session.
                 if let Ok(conn) = outcome {
-                    let _ = conn.close();
+                    std::thread::spawn(move || {
+                        let _ = conn.close();
+                    });
                 }
                 continue;
             };
@@ -3266,6 +3614,7 @@ impl SessionManager {
             let Ok((session_id, seq, qr, done)) = self.result_rx.try_recv() else {
                 break;
             };
+            self.ui_dirty = true;
             if let Some(sess) = self.sessions.iter_mut().find(|s| s.id == session_id) {
                 // Ignore results from an outdated job (superseded by a newer
                 // execution on the same session) — prevents interleaving/stale data.
@@ -3686,6 +4035,7 @@ impl SessionManager {
     pub fn poll_metadata(&mut self) {
         let mut touched_active = false;
         while let Ok(msg) = self.meta_rx.try_recv() {
+            self.ui_dirty = true;
             let Some(idx) = self.sessions.iter().position(|s| s.id == msg.session_id) else {
                 continue;
             };
@@ -3839,34 +4189,20 @@ impl SessionManager {
         b: &DbSessionInfo,
         col: usize,
     ) -> std::cmp::Ordering {
+        let cmp_ci = |x: &str, y: &str| {
+            x.bytes()
+                .map(|b| b.to_ascii_lowercase())
+                .cmp(y.bytes().map(|b| b.to_ascii_lowercase()))
+                .then_with(|| x.cmp(y))
+        };
         match col {
             0 => a.sid.cmp(&b.sid),
             1 => a.serial.cmp(&b.serial),
-            2 => a
-                .username
-                .to_lowercase()
-                .cmp(&b.username.to_lowercase())
-                .then_with(|| a.username.cmp(&b.username)),
-            3 => a
-                .status
-                .to_lowercase()
-                .cmp(&b.status.to_lowercase())
-                .then_with(|| a.status.cmp(&b.status)),
-            4 => a
-                .machine
-                .to_lowercase()
-                .cmp(&b.machine.to_lowercase())
-                .then_with(|| a.machine.cmp(&b.machine)),
-            5 => a
-                .program
-                .to_lowercase()
-                .cmp(&b.program.to_lowercase())
-                .then_with(|| a.program.cmp(&b.program)),
-            6 => a
-                .sql_id
-                .to_lowercase()
-                .cmp(&b.sql_id.to_lowercase())
-                .then_with(|| a.sql_id.cmp(&b.sql_id)),
+            2 => cmp_ci(&a.username, &b.username),
+            3 => cmp_ci(&a.status, &b.status),
+            4 => cmp_ci(&a.machine, &b.machine),
+            5 => cmp_ci(&a.program, &b.program),
+            6 => cmp_ci(&a.sql_id, &b.sql_id),
             7 => a.logon_time.cmp(&b.logon_time),
             _ => std::cmp::Ordering::Equal,
         }
@@ -4084,6 +4420,7 @@ impl SessionManager {
     #[allow(dead_code)]
     pub(crate) fn fresh_session_list(&mut self) -> Vec<DbSessionInfo> {
         if self.session_list_stale() {
+            self.ui_dirty = true;
             self.request_session_list();
         }
         self.visible_session_list()
@@ -4108,6 +4445,7 @@ impl SessionManager {
             return;
         }
         if self.session_list_stale() {
+            self.ui_dirty = true;
             self.request_session_list();
         }
     }
@@ -4181,6 +4519,7 @@ impl SessionManager {
             )
         };
         if in_view && !busy {
+            self.ui_dirty = true;
             self.load_selected_sql();
         }
     }
@@ -4348,6 +4687,7 @@ impl SessionManager {
                 Ok(m) => m,
                 Err(_) => break,
             };
+            self.ui_dirty = true;
             let Some(sess) = self.sessions.iter_mut().find(|s| s.id == msg.sid) else {
                 continue;
             };
@@ -4423,6 +4763,7 @@ impl SessionManager {
                 Ok(m) => m,
                 Err(_) => break,
             };
+            self.ui_dirty = true;
             let Some(sess) = self.sessions.iter_mut().find(|s| s.id == msg.sid) else {
                 continue;
             };
@@ -4452,6 +4793,7 @@ impl SessionManager {
                 Ok(m) => m,
                 Err(_) => break,
             };
+            self.ui_dirty = true;
             let Some(sess) = self.sessions.iter_mut().find(|s| s.id == msg.sid) else {
                 continue;
             };
@@ -4713,6 +5055,7 @@ impl SessionManager {
                 Ok(m) => m,
                 Err(_) => break,
             };
+            self.ui_dirty = true;
             match msg {
                 CatMsg::Schemas { sid, result } => {
                     let Some(sess) = self.sessions.iter_mut().find(|s| s.id == sid) else {
@@ -4932,56 +5275,42 @@ impl SessionManager {
         if filter.is_empty() {
             return rows;
         }
-        // Keep matching rows plus the parents needed for tree context.
+        // Keep matching rows plus their ancestors in O(N) using tracked
+        // parent indices (rows are emitted in pre-order tree sequence).
         let mut keep = vec![false; rows.len()];
+        let mut cur_schema: Option<usize> = None;
+        let mut cur_group: Option<usize> = None;
+        let mut cur_table: Option<usize> = None;
         for (i, row) in rows.iter().enumerate() {
-            if explorer_row_label(sess, row)
-                .to_lowercase()
-                .contains(&filter)
-            {
+            match row {
+                ExplorerRow::Schema { .. } => {
+                    cur_schema = Some(i);
+                    cur_group = None;
+                    cur_table = None;
+                }
+                ExplorerRow::Group { .. } => {
+                    cur_group = Some(i);
+                    cur_table = None;
+                }
+                ExplorerRow::Table { .. } => {
+                    cur_table = Some(i);
+                }
+                ExplorerRow::Column { .. } => {}
+            }
+            let label = explorer_row_label(sess, row);
+            if label.to_lowercase().contains(&filter) {
                 keep[i] = true;
-                // Walk up to the root, keeping every ancestor.
-                let mut j = i;
-                while j > 0 {
-                    j -= 1;
-                    let parent = match (&rows[j], row) {
-                        (ExplorerRow::Schema { idx }, ExplorerRow::Group { sidx, .. })
-                            if idx == sidx =>
-                        {
-                            true
-                        }
-                        (ExplorerRow::Schema { idx }, ExplorerRow::Table { sidx, .. })
-                            if idx == sidx =>
-                        {
-                            true
-                        }
-                        (ExplorerRow::Schema { idx }, ExplorerRow::Column { sidx, .. })
-                            if idx == sidx =>
-                        {
-                            true
-                        }
-                        (
-                            ExplorerRow::Group { sidx: ps, gidx: pg },
-                            ExplorerRow::Table { sidx, gidx, .. },
-                        ) if ps == sidx && pg == gidx => true,
-                        (
-                            ExplorerRow::Group { sidx: ps, gidx: pg },
-                            ExplorerRow::Column { sidx, gidx, .. },
-                        ) if ps == sidx && pg == gidx => true,
-                        (
-                            ExplorerRow::Table {
-                                sidx: ps,
-                                gidx: pg,
-                                tidx: pt,
-                            },
-                            ExplorerRow::Column {
-                                sidx, gidx, tidx, ..
-                            },
-                        ) if ps == sidx && pg == gidx && pt == tidx => true,
-                        _ => false,
-                    };
-                    if parent {
-                        keep[j] = true;
+                if let Some(si) = cur_schema {
+                    keep[si] = true;
+                }
+                if matches!(row, ExplorerRow::Table { .. } | ExplorerRow::Column { .. }) {
+                    if let Some(gi) = cur_group {
+                        keep[gi] = true;
+                    }
+                }
+                if matches!(row, ExplorerRow::Column { .. }) {
+                    if let Some(ti) = cur_table {
+                        keep[ti] = true;
                     }
                 }
             }
@@ -5023,7 +5352,13 @@ impl SessionManager {
         self.sessions[self.active_idx].explorer_cursor = next;
         self.sessions[self.active_idx].explorer_detail_scroll = 0;
         self.sessions[self.active_idx].explorer_detail_col_scroll = 0;
-        self.maybe_load_detail_for_cursor();
+        // Debounce detail loads (200ms) and bump latest_seq so scrolling past
+        // many tables skips intermediate WAN preview/DDL queries.
+        self.sessions[self.active_idx]
+            .explorer_latest_seq
+            .fetch_add(1, Ordering::SeqCst);
+        self.sessions[self.active_idx].explorer_debounce_until =
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(200));
     }
 
     /// Shared read access to one object node.
@@ -5476,12 +5811,24 @@ impl SessionManager {
         let (name, kind) = (obj.name.clone(), obj.kind.clone());
         let conn = self.active_connection();
         let exec_lock = self.sessions[self.active_idx].exec_lock.clone();
+        let latest_seq = self.sessions[self.active_idx].explorer_latest_seq.clone();
+        let my_seq = latest_seq.load(Ordering::SeqCst);
         let tx = self.explorer_tx.clone();
         thread::spawn(move || {
             let result = match conn {
                 Some(c) => {
                     // Serialize with editor queries on the same connection.
                     let _guard = exec_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if offset == 0 && latest_seq.load(Ordering::SeqCst) != my_seq {
+                        let _ = tx.send(ExplorerMsg::Skipped {
+                            sid,
+                            schema,
+                            name,
+                            kind,
+                            req: Some(req),
+                        });
+                        return;
+                    }
                     c.execute_query_paged(&sql, offset, Self::EXPLORER_PREVIEW_LIMIT)
                 }
                 None => QueryRow {
@@ -5539,11 +5886,23 @@ impl SessionManager {
         let (name, kind) = (obj.name.clone(), obj.kind.clone());
         let conn = self.active_connection();
         let exec_lock = self.sessions[self.active_idx].exec_lock.clone();
+        let latest_seq = self.sessions[self.active_idx].explorer_latest_seq.clone();
+        let my_seq = latest_seq.load(Ordering::SeqCst);
         let tx = self.explorer_tx.clone();
         thread::spawn(move || {
             let result = match conn {
                 Some(c) => {
                     let _guard = exec_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if latest_seq.load(Ordering::SeqCst) != my_seq {
+                        let _ = tx.send(ExplorerMsg::Skipped {
+                            sid,
+                            schema,
+                            name,
+                            kind,
+                            req: None,
+                        });
+                        return;
+                    }
                     c.object_ddl(&schema, &name, &kind)
                         // {:#} keeps the whole cause chain, not just the top line.
                         .map_err(|e| format!("{:#}", e))
@@ -5594,11 +5953,24 @@ impl SessionManager {
     /// Drain finished background preview/DDL loads into the tree cache.
     /// Called every frame (like `poll_result`).
     pub fn poll_explorer(&mut self) {
+        // Fire any settled F12 cursor-move debounce.
+        let due = matches!(
+            self.sessions[self.active_idx].explorer_debounce_until,
+            Some(t) if t <= std::time::Instant::now()
+        );
+        if due {
+            self.sessions[self.active_idx].explorer_debounce_until = None;
+            if self.sessions[self.active_idx].mode == SessionMode::DbExplorer {
+                self.ui_dirty = true;
+                self.maybe_load_detail_for_cursor();
+            }
+        }
         for _ in 0..16 {
             let msg = match self.explorer_rx.try_recv() {
                 Ok(m) => m,
                 Err(_) => break,
             };
+            self.ui_dirty = true;
             match msg {
                 ExplorerMsg::Preview {
                     sid,
@@ -5668,6 +6040,23 @@ impl SessionManager {
                         e.ddl_loading = false;
                     }
                 }
+                ExplorerMsg::Skipped {
+                    sid,
+                    schema,
+                    name,
+                    kind,
+                    req,
+                } => {
+                    if let Some(e) =
+                        Self::find_cached_object(&mut self.sessions, sid, &schema, &name, &kind)
+                    {
+                        match req {
+                            Some(r) if e.preview_req == r => e.preview_loading = false,
+                            Some(_) => {}
+                            None => e.ddl_loading = false,
+                        }
+                    }
+                }
             }
         }
     }
@@ -5675,7 +6064,11 @@ impl SessionManager {
     pub fn check_connections(&mut self) {
         let map = self.conn_map.lock().unwrap_or_else(|e| e.into_inner());
         for session in &mut self.sessions {
-            session.is_connected = map.contains_key(&session.id);
+            let connected = map.contains_key(&session.id);
+            if session.is_connected != connected {
+                session.is_connected = connected;
+                self.ui_dirty = true;
+            }
         }
     }
 
@@ -5799,6 +6192,7 @@ impl SessionManager {
     /// Drain finished F4 DDL lookups onto their sessions.
     pub fn poll_ddl(&mut self) {
         while let Ok(msg) = self.ddl_rx.try_recv() {
+            self.ui_dirty = true;
             let Some(sess) = self.sessions.iter_mut().find(|s| s.id == msg.sid) else {
                 continue;
             };
@@ -5954,6 +6348,7 @@ impl SessionManager {
             }
         };
         if due {
+            self.ui_dirty = true;
             self.refresh_performance(true);
         }
     }
@@ -6073,6 +6468,7 @@ impl SessionManager {
     /// Drain finished F6 snapshot + DBA query results.
     pub fn poll_perf(&mut self) {
         while let Ok(msg) = self.perf_rx.try_recv() {
+            self.ui_dirty = true;
             let Some(sess) = self.sessions.iter_mut().find(|s| s.id == msg.sid) else {
                 continue;
             };
@@ -6082,8 +6478,8 @@ impl SessionManager {
             }
             if let Some(snap_res) = msg.snapshot {
                 match snap_res {
-                    Ok(snap) => {
-                        sess.perf_history.record(&snap);
+                    Ok(mut snap) => {
+                        sess.perf_history.record(&mut snap);
                         sess.perf_snapshot = Some(snap);
                         sess.perf_snapshot_error = None;
                     }
@@ -7561,5 +7957,41 @@ mod tests {
         let dbg = format!("{:?}", dlg);
         assert!(!dbg.contains("top_secret_pw"));
         assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn editor_move_to_start_end_and_kills() {
+        let mut ed = SqlEditor::new();
+        ed.set_text("select foo, bar\nfrom café\nwhere 1=1");
+
+        ed.move_to_end();
+        assert_eq!((ed.cursor_row, ed.cursor_col), (2, "where 1=1".len()));
+        // kill_line at EOF is a no-op and does not pollute undo.
+        ed.dirty = false;
+        assert_eq!(ed.kill_line(), "");
+        assert!(!ed.dirty);
+
+        ed.move_to_start();
+        assert_eq!((ed.cursor_row, ed.cursor_col), (0, 0));
+        assert_eq!(ed.kill_word_backward(), "");
+
+        // Forward kill word (Emacs M-d semantics: stops before trailing separators).
+        assert_eq!(ed.kill_word_forward(), "select");
+        assert_eq!(ed.lines[0], " foo, bar");
+        assert_eq!(ed.kill_word_forward(), " foo");
+        assert_eq!(ed.lines[0], ", bar");
+        assert_eq!(ed.kill_word_forward(), ", bar");
+        assert_eq!(ed.lines[0], "");
+
+        // kill_line at EOL joins next line and returns newline.
+        assert_eq!(ed.kill_line(), "\n");
+        assert_eq!(ed.lines[0], "from café");
+        // Kill across Unicode word.
+        ed.move_to_line_end();
+        assert_eq!(ed.kill_word_backward(), "café");
+        assert_eq!(ed.lines[0], "from ");
+        assert!(ed.undo());
+        assert_eq!(ed.lines[0], "from café");
+        assert_eq!(ed.cursor_col, "from café".len());
     }
 }
