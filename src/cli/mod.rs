@@ -51,7 +51,7 @@ descriptor belongs to its backend (switching backend drops its host/port).\n\
 \n\
   Other:\n\
     FROG_CONFIG=~/.config/frog/prod.yml  FROG_MAX_ROWS=1000  FROG_NO_AUTOCOMMIT=true\n\
-    FROG_KEYBINDINGS=~/.config/frog/keybindings.yml (--keybindings; default template shipped in release zip)\n\
+    FROG_KEYBINDINGS=~/.config/frog/keybindings.yml (--keybindings; default template shipped in release .tar.gz)\n\
     -c/--connection NAME (FROG_CONNECTION): saved entry from config.yml connections[]\n\
     FROG_SESSION_REFRESH_SECS=60 (F2 auto-refresh, seconds; 0 = manual only)\n\
     FROG_CLIPBOARD_CMD='clip.exe' (custom copy helper; auto-detected on WSL/Windows)\n\
@@ -90,7 +90,7 @@ pub struct CliArgs {
     pub config_file: Option<PathBuf>,
 
     /// Path to a custom keybindings YAML file (default: ~/.config/frog/keybindings.yml).
-    /// A commented template filled with all defaults (`keybindings.yml`) is included in the release zip.
+    /// A commented template filled with all defaults (`keybindings.yml`) is included in the release `.tar.gz`.
     #[arg(long = "keybindings", env = "FROG_KEYBINDINGS")]
     pub keybindings_file: Option<PathBuf>,
 

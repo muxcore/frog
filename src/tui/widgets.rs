@@ -1,5 +1,9 @@
 use crate::db::completion::CompletionPopup;
 use crate::db::connection::QueryRow;
+use crate::db::export::{
+    format_bytes as format_bytes_u64, format_count, CsvExportFocus, CsvExportPhase, EstimateStage,
+    DELIMITER_PRESETS,
+};
 use crate::db::session_manager::{
     ConnectionDialog, ExplorerRow, Session, SessionManager, SessionMode, TableRect, TableSelection,
 };
@@ -2868,6 +2872,7 @@ fn help_lines() -> Vec<Line<'static>> {
         Line::from("  Shift+drag          Terminal-native select+copy — works in Git Bash/mintty with no setup"),
         Line::from("                      (frog also copies via OS clipboard/helpers/OSC52; the status line names which worked)"),
         Line::from("  Ctrl+D              Cycle result format: Table → Markdown → ASCII"),
+        Line::from("  e                   Export table/results to CSV (when Results is focused; estimates size & picks delimiter)"),
         Line::from("  Alt+T               Transpose rows ↔ columns (Excel-style, loaded rows only)"),
         Line::from("  Alt+D               Differences only: in the transposed view, hide columns whose values are identical in every loaded row (also :diff [on|off])"),
         Line::from("  Arrow keys / PgUp/PgDn  Scroll results"),
@@ -2910,7 +2915,7 @@ fn help_lines() -> Vec<Line<'static>> {
         Line::from("  F4                  Object DDL viewer — Ctrl+C/Y copy DDL · Enter/i load into editor · n new tab · r reload"),
         Line::from("  F6                  Performance & DBA dashboard — gauges/sparklines + curated DBA queries (locks, CPU, memory, waits)"),
         Line::from("    in perf: 1-0/↑↓ pick query · Enter/R refresh · a 30s live auto-refresh · v toggle SQL · s load SQL→editor · n→new tab"),
-        Line::from("  F12                 DB explorer — schema/type folders, result-style preview, DDL (F4 opens full DDL)"),
+        Line::from("  F12                 DB explorer — schema/type folders, result-style preview, DDL (F4 opens full DDL, e exports CSV)"),
         Line::from("    panes: Tab focus (Objects/Detail) · F11 zoom · Alt+↑/↓ resize · ↑↓/PgUp/PgDn + ←→ scroll detail · Ctrl+F more rows · wheel scrolls"),
         Line::from("  Esc / q             Return to query editor"),
         Line::from("  Ctrl+Z              Suspend to shell (`fg` resumes)"),
@@ -2918,7 +2923,7 @@ fn help_lines() -> Vec<Line<'static>> {
         Line::from("  Ctrl+S              Incremental search (Emacs I-search) — type to find, Ctrl-S next, Ctrl-R prev, Enter/Esc done, Ctrl-G cancel"),
         Line::from(""),
         Line::from(Span::styled(
-            "  Custom keybindings: edit ~/.config/frog/keybindings.yml (or pass --keybindings / FROG_KEYBINDINGS; template in release zip)",
+            "  Custom keybindings: edit ~/.config/frog/keybindings.yml (or pass --keybindings / FROG_KEYBINDINGS; template in release .tar.gz)",
             Style::default().fg(Color::DarkGray),
         )),
     ]
@@ -3350,13 +3355,13 @@ fn render_explorer_tree(
             )
         } else {
             format!(
-                " DB Explorer — ↑↓ move · →/Enter expand · F4 DDL · s SELECT→editor · d reload · / filter · r refresh · Tab pane · F11 zoom · Esc back{}{} ",
+                " DB Explorer — ↑↓ move · →/Enter expand · F4 DDL · e CSV · s SELECT→editor · d reload · / filter · r refresh · Tab pane · F11 zoom · Esc back{}{} ",
                 filter_note, loading_note
             )
         }
     } else {
         format!(
-            " {}Objects ({} shown{}) · Tab pane · F11 zoom{}{} ",
+            " {}Objects ({} shown{}) · e CSV · Tab pane · F11 zoom{}{} ",
             if focused { "▸ " } else { "" },
             rows.len(),
             if sess.explorer_filter.is_empty() {
@@ -3910,6 +3915,517 @@ fn explorer_object_detail(
     D::Text(title, top)
 }
 
+/// Compute a centered popup rectangle inside `area`.
+fn centered_popup_rect(area: Rect, desired_w: u16, desired_h: u16) -> Rect {
+    let w = desired_w
+        .min(area.width.saturating_sub(4))
+        .max(30.min(area.width));
+    let h = desired_h.min(area.height.saturating_sub(2)).max(5.min(area.height));
+    let x = area.x + (area.width.saturating_sub(w)) / 2;
+    let y = area.y + (area.height.saturating_sub(h)) / 2;
+    Rect::new(x, y, w, h)
+}
+
+fn export_spinner(elapsed_ms: u128) -> &'static str {
+    const FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    FRAMES[((elapsed_ms / 120) as usize) % FRAMES.len()]
+}
+
+/// Centered modal popup for streaming CSV export:
+/// Estimating -> Configure (delimiter -> file name + live size) -> Exporting -> Done / Error.
+pub fn render_csv_export_popup(session: &Session, f: &mut Frame, area: Rect) {
+    let Some(state) = session.csv_export.as_ref() else {
+        return;
+    };
+    let has_in_memory_warning = matches!(
+        state.source,
+        crate::db::export::ExportSource::InMemory {
+            warning: Some(_),
+            ..
+        }
+    );
+    let desired_h = match &state.phase {
+        CsvExportPhase::Estimating { .. } => 10,
+        CsvExportPhase::Configure { .. } => {
+            if has_in_memory_warning {
+                21
+            } else {
+                20
+            }
+        }
+        CsvExportPhase::Exporting { .. } => 12,
+        CsvExportPhase::Done { .. } => 11,
+        CsvExportPhase::Error { .. } => 10,
+    };
+    let popup_area = centered_popup_rect(area, 70, desired_h);
+    f.render_widget(Clear, popup_area);
+
+    let title = match &state.phase {
+        CsvExportPhase::Estimating { .. } => " Export to CSV — Estimating Size ",
+        CsvExportPhase::Configure { .. } => " Export to CSV ",
+        CsvExportPhase::Exporting { .. } => " Export to CSV — Exporting ",
+        CsvExportPhase::Done { .. } => " Export to CSV — Complete ",
+        CsvExportPhase::Error { .. } => " Export to CSV — Error ",
+    };
+    let border_color = match &state.phase {
+        CsvExportPhase::Estimating { .. } | CsvExportPhase::Exporting { .. } => Color::Yellow,
+        CsvExportPhase::Configure { .. } => Color::Cyan,
+        CsvExportPhase::Done { .. } => Color::Green,
+        CsvExportPhase::Error { .. } => Color::Red,
+    };
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(border_color))
+        .style(Style::default().bg(Color::Rgb(20, 24, 34)));
+    let inner = block.inner(popup_area);
+    f.render_widget(block, popup_area);
+
+    let source_name = state.source.display_name();
+    let elapsed = state.started_at.elapsed();
+    let elapsed_secs = elapsed.as_secs_f64();
+    let spin = export_spinner(elapsed.as_millis());
+
+    match &state.phase {
+        CsvExportPhase::Estimating { stage } => {
+            let stage_line = match stage {
+                EstimateStage::SamplingRows => {
+                    format!(" {} Sampling rows to measure row size…", spin)
+                }
+                EstimateStage::CountingRows {
+                    sampled_rows,
+                    avg_row_bytes,
+                } => {
+                    format!(
+                        " {} Counting total rows… (sampled {} rows, avg ~{} B/row)",
+                        spin, sampled_rows, avg_row_bytes
+                    )
+                }
+            };
+            let lines = vec![
+                Line::from(vec![
+                    Span::styled(" Target:  ", Style::default().fg(Color::Cyan)),
+                    Span::styled(source_name, Style::default().fg(Color::White)),
+                ]),
+                Line::from(""),
+                Line::from(Span::styled(
+                    stage_line,
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    format!(" Elapsed: {:.1}s", elapsed_secs),
+                    Style::default().fg(Color::DarkGray),
+                )),
+                Line::from(""),
+                Line::from(Span::styled(
+                    " Esc / Ctrl+C: cancel ",
+                    Style::default().fg(Color::DarkGray),
+                )),
+            ];
+            f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+        }
+        CsvExportPhase::Configure { estimate } => {
+            let delim = state.active_delimiter();
+            let est_bytes = estimate.estimated_bytes(delim);
+            let header_bytes = estimate.header_bytes(delim);
+            let avg_row_label = match estimate.avg_row_bytes(delim) {
+                Some(avg) => format!(
+                    "~{} B/row  (header: {} B)",
+                    avg.round() as u64,
+                    header_bytes
+                ),
+                None => format!("0 B/row  (header: {} B)", header_bytes),
+            };
+            let size_label = if estimate.exact_size {
+                format!("{} (exact)", format_bytes_u64(est_bytes))
+            } else {
+                format!(
+                    "~{} (approx. from {}-row sample)",
+                    format_bytes_u64(est_bytes),
+                    estimate.sample_rows.len()
+                )
+            };
+            let delim_focused = state.focus == CsvExportFocus::Delimiter;
+            let path_focused = state.focus == CsvExportFocus::OutputPath;
+            let compact = inner.height < 16;
+
+            let mut lines = vec![
+                Line::from(vec![
+                    Span::styled(" Target:    ", Style::default().fg(Color::Cyan)),
+                    Span::styled(
+                        format!("{} ({} cols)", source_name, estimate.columns.len()),
+                        Style::default().fg(Color::White),
+                    ),
+                ]),
+                Line::from(vec![
+                    Span::styled(" Rows:      ", Style::default().fg(Color::Cyan)),
+                    Span::styled(
+                        format_count(estimate.row_count),
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("   Avg row: ", Style::default().fg(Color::Cyan)),
+                    Span::styled(avg_row_label, Style::default().fg(Color::White)),
+                ]),
+                Line::from(vec![
+                    Span::styled(" Est. size: ", Style::default().fg(Color::Cyan)),
+                    Span::styled(
+                        size_label,
+                        Style::default()
+                            .fg(Color::Green)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]),
+            ];
+            if !compact {
+                lines.push(Line::from(""));
+            }
+
+            let delim_hdr = if delim_focused {
+                " ▸ Step 1 — CSV Delimiter:"
+            } else {
+                "   Step 1 — CSV Delimiter:"
+            };
+            lines.push(Line::from(Span::styled(
+                delim_hdr,
+                Style::default()
+                    .fg(if delim_focused {
+                        Color::Cyan
+                    } else {
+                        Color::DarkGray
+                    })
+                    .add_modifier(if delim_focused {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            )));
+
+            let custom_sym = if state.custom_delimiter == '\t' {
+                "\\t".to_string()
+            } else {
+                state.custom_delimiter.to_string()
+            };
+
+            if compact {
+                let mut spans = vec![Span::raw("   ")];
+                for (i, (_, sym, _)) in DELIMITER_PRESETS.iter().enumerate() {
+                    let selected = state.delimiter_idx == i;
+                    let dot = if selected { "•" } else { " " };
+                    let style = if selected && delim_focused {
+                        Style::default()
+                            .bg(Color::Rgb(50, 62, 92))
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD)
+                    } else if selected {
+                        Style::default().fg(Color::Yellow)
+                    } else {
+                        Style::default().fg(Color::White)
+                    };
+                    spans.push(Span::styled(format!("({})[{}]{} ", dot, i + 1, sym), style));
+                }
+                let selected = state.delimiter_idx == 4;
+                let dot = if selected { "•" } else { " " };
+                let style = if selected && delim_focused {
+                    Style::default()
+                        .bg(Color::Rgb(50, 62, 92))
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD)
+                } else if selected {
+                    Style::default().fg(Color::Yellow)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                spans.push(Span::styled(format!("({})[5][{}]", dot, custom_sym), style));
+                lines.push(Line::from(spans));
+            } else {
+                for (i, (_, sym, name)) in DELIMITER_PRESETS.iter().enumerate() {
+                    let selected = state.delimiter_idx == i;
+                    let dot = if selected { "(•)" } else { "( )" };
+                    let style = if selected && delim_focused {
+                        Style::default()
+                            .bg(Color::Rgb(50, 62, 92))
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD)
+                    } else if selected {
+                        Style::default().fg(Color::Yellow)
+                    } else {
+                        Style::default().fg(Color::White)
+                    };
+                    lines.push(Line::from(Span::styled(
+                        format!("   {} [{}] {:<10} {}", dot, i + 1, name, sym),
+                        style,
+                    )));
+                }
+                let selected = state.delimiter_idx == 4;
+                let dot = if selected { "(•)" } else { "( )" };
+                let style = if selected && delim_focused {
+                    Style::default()
+                        .bg(Color::Rgb(50, 62, 92))
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD)
+                } else if selected {
+                    Style::default().fg(Color::Yellow)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                let hint = if selected && delim_focused {
+                    "  (type char)"
+                } else {
+                    ""
+                };
+                lines.push(Line::from(Span::styled(
+                    format!("   {} [5] Custom: [{}]{}", dot, custom_sym, hint),
+                    style,
+                )));
+                lines.push(Line::from(""));
+            }
+
+            let path_label = if path_focused {
+                " ▸ Step 2 — Output file: "
+            } else {
+                "   Step 2 — Output file: "
+            };
+            let path_span = if path_focused {
+                let mut pos = state.output_cursor.min(state.output_path.len());
+                while pos > 0 && !state.output_path.is_char_boundary(pos) {
+                    pos -= 1;
+                }
+                Span::styled(
+                    format!(
+                        "{}▏{}",
+                        &state.output_path[..pos],
+                        &state.output_path[pos..]
+                    ),
+                    Style::default()
+                        .bg(Color::Rgb(50, 62, 92))
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Span::styled(state.output_path.clone(), Style::default().fg(Color::White))
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    path_label,
+                    Style::default()
+                        .fg(if path_focused {
+                            Color::Cyan
+                        } else {
+                            Color::DarkGray
+                        })
+                        .add_modifier(if path_focused {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                ),
+                path_span,
+            ]));
+
+            if let crate::db::export::ExportSource::InMemory {
+                warning: Some(ref warn),
+                ..
+            } = state.source
+            {
+                lines.push(Line::from(Span::styled(
+                    format!("   ⚠ {}", warn),
+                    Style::default().fg(Color::Yellow),
+                )));
+            }
+
+            if let Some(ref err) = state.validation_error {
+                lines.push(Line::from(Span::styled(
+                    format!("   ⚠ {}", err),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )));
+            } else if state
+                .preview_resolved_path()
+                .is_some_and(|p| p.exists())
+            {
+                lines.push(Line::from(Span::styled(
+                    "   ⚠ File exists (will overwrite)",
+                    Style::default().fg(Color::Yellow),
+                )));
+            } else if !compact {
+                let dir_hint = std::env::current_dir()
+                    .map(|d| format!("   Save in: {}  (Ctrl+U clear)", d.display()))
+                    .unwrap_or_default();
+                lines.push(Line::from(Span::styled(
+                    dir_hint,
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+
+            let footer = if delim_focused {
+                " ↑↓/1-5: delimiter · Enter/Tab: next (file name) · Esc: cancel "
+            } else {
+                " Type file name · Enter: start export · Tab: back · Esc: cancel "
+            };
+            lines.push(Line::from(Span::styled(
+                footer,
+                Style::default().fg(Color::DarkGray),
+            )));
+            f.render_widget(Paragraph::new(lines), inner);
+        }
+        CsvExportPhase::Exporting {
+            estimate,
+            delimiter,
+            target_path,
+            rows_written,
+            bytes_written,
+        } => {
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(4),
+                    Constraint::Length(1),
+                    Constraint::Length(1),
+                    Constraint::Min(1),
+                ])
+                .split(inner);
+            let delim_label = if *delimiter == '\t' {
+                "\\t".to_string()
+            } else {
+                delimiter.to_string()
+            };
+            let top = vec![
+                Line::from(vec![
+                    Span::styled(" Target:    ", Style::default().fg(Color::Cyan)),
+                    Span::styled(source_name, Style::default().fg(Color::White)),
+                ]),
+                Line::from(vec![
+                    Span::styled(" File:      ", Style::default().fg(Color::Cyan)),
+                    Span::styled(target_path.clone(), Style::default().fg(Color::White)),
+                ]),
+                Line::from(vec![
+                    Span::styled(" Delimiter: ", Style::default().fg(Color::Cyan)),
+                    Span::styled(delim_label, Style::default().fg(Color::Yellow)),
+                ]),
+                Line::from(""),
+            ];
+            f.render_widget(Paragraph::new(top), chunks[0]);
+
+            let ratio = if estimate.row_count > 0 {
+                (*rows_written as f64 / estimate.row_count as f64).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let pct = (ratio * 100.0).round() as u16;
+            let gauge = Gauge::default()
+                .gauge_style(Style::default().fg(Color::Cyan).bg(Color::Rgb(40, 46, 62)))
+                .ratio(ratio)
+                .label(format!("{} {}%", spin, pct));
+            f.render_widget(gauge, chunks[1]);
+
+            let est_bytes = estimate.estimated_bytes(*delimiter);
+            let progress_text = if estimate.row_count > 0 {
+                format!(
+                    " Rows: {} / {}  ·  Written: {} / ~{}  ·  {:.1}s",
+                    format_count(*rows_written),
+                    format_count(estimate.row_count),
+                    format_bytes_u64(*bytes_written),
+                    format_bytes_u64(est_bytes),
+                    elapsed_secs
+                )
+            } else {
+                format!(
+                    " Rows: {}  ·  Written: {}  ·  {:.1}s",
+                    format_count(*rows_written),
+                    format_bytes_u64(*bytes_written),
+                    elapsed_secs
+                )
+            };
+            let bottom = vec![
+                Line::from(Span::styled(progress_text, Style::default().fg(Color::White))),
+                Line::from(""),
+                Line::from(Span::styled(
+                    " Esc / Ctrl+C: cancel ",
+                    Style::default().fg(Color::DarkGray),
+                )),
+            ];
+            f.render_widget(Paragraph::new(bottom), chunks[3]);
+        }
+        CsvExportPhase::Done {
+            path,
+            delimiter,
+            stats,
+        } => {
+            let delim_label = if *delimiter == '\t' {
+                "\\t".to_string()
+            } else {
+                delimiter.to_string()
+            };
+            let lines = vec![
+                Line::from(Span::styled(
+                    " ✓ Export complete",
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled(" File:      ", Style::default().fg(Color::Cyan)),
+                    Span::styled(path.clone(), Style::default().fg(Color::White)),
+                ]),
+                Line::from(vec![
+                    Span::styled(" Rows:      ", Style::default().fg(Color::Cyan)),
+                    Span::styled(
+                        format_count(stats.rows_written),
+                        Style::default().fg(Color::Yellow),
+                    ),
+                ]),
+                Line::from(vec![
+                    Span::styled(" Size:      ", Style::default().fg(Color::Cyan)),
+                    Span::styled(
+                        format_bytes_u64(stats.bytes_written),
+                        Style::default().fg(Color::Green),
+                    ),
+                ]),
+                Line::from(vec![
+                    Span::styled(" Delimiter: ", Style::default().fg(Color::Cyan)),
+                    Span::styled(delim_label, Style::default().fg(Color::White)),
+                ]),
+                Line::from(vec![
+                    Span::styled(" Elapsed:   ", Style::default().fg(Color::Cyan)),
+                    Span::styled(
+                        format!("{:.2}s", stats.elapsed_ms as f64 / 1000.0),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ]),
+                Line::from(""),
+                Line::from(Span::styled(
+                    " Enter / Esc: close ",
+                    Style::default().fg(Color::DarkGray),
+                )),
+            ];
+            f.render_widget(Paragraph::new(lines), inner);
+        }
+        CsvExportPhase::Error { message } => {
+            let lines = vec![
+                Line::from(Span::styled(
+                    " ✕ Export failed",
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+                Line::from(Span::styled(
+                    format!(" {}", message),
+                    Style::default().fg(Color::White),
+                )),
+                Line::from(""),
+                Line::from(Span::styled(
+                    " Enter / Esc: close ",
+                    Style::default().fg(Color::DarkGray),
+                )),
+            ];
+            f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3995,6 +4511,7 @@ mod tests {
             page_size: 100,
             byte_count: 0,
             total_fetched: 8,
+            raw_meta: Default::default(),
         }
     }
 
@@ -4276,6 +4793,7 @@ mod tests {
             page_size: 100,
             byte_count: 0,
             total_fetched: 8,
+            raw_meta: Default::default(),
         });
         session.table_selection = Some(TableSelection {
             anchor_row: Some(1),
@@ -4306,5 +4824,66 @@ mod tests {
         // Selection range is advertised in the title; selected rows render.
         assert!(text.contains("[sel r2-3 c1-2]"));
         assert!(text.contains("name2"));
+    }
+
+    #[test]
+    fn csv_export_popup_renders_estimate_and_filename_on_normal_and_compact_screens() {
+        use crate::db::export::{CsvEstimate, CsvExportState, ExportSource};
+        use ratatui::backend::TestBackend;
+
+        let mut sm = SessionManager::new();
+        let session = sm.active_session_mut();
+        let mut st = CsvExportState::new(
+            1,
+            ExportSource::Table {
+                schema: "HR".into(),
+                name: "ORDERS".into(),
+                kind: "TABLE".into(),
+            },
+        );
+        st.phase = CsvExportPhase::Configure {
+            estimate: CsvEstimate {
+                row_count: 250_000,
+                columns: vec!["id".into(), "amount".into(), "created_at".into()],
+                sample_rows: vec![
+                    vec!["1".into(), "123.45".into(), "2026-12-22".into()],
+                    vec!["2".into(), "67.89".into(), "2026-12-21".into()],
+                ],
+                exact_size: false,
+                elapsed_ms: 42,
+            },
+        };
+        session.csv_export = Some(st);
+
+        for (w, h) in [(80u16, 24u16), (64u16, 14u16)] {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            terminal
+                .draw(|f| {
+                    render_csv_export_popup(session, f, f.area());
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let mut text = String::new();
+            for y in 0..buffer.area.height {
+                for x in 0..buffer.area.width {
+                    text.push_str(buffer[(x, y)].symbol());
+                }
+            }
+            assert!(text.contains("250,000"), "missing row count at {w}x{h}");
+            assert!(text.contains("Avg row:"), "missing avg row at {w}x{h}");
+            assert!(text.contains("Est. size:"), "missing est size at {w}x{h}");
+            assert!(
+                text.contains("Step 1"),
+                "missing delimiter step at {w}x{h}"
+            );
+            assert!(
+                text.contains("Output file:"),
+                "missing output file field at {w}x{h}"
+            );
+            assert!(
+                text.contains("ORDERS.csv"),
+                "missing default filename at {w}x{h}"
+            );
+        }
     }
 }

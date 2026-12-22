@@ -4,6 +4,11 @@ use crate::db::connection::{
     ColumnInfo, DbConnection, DbSessionInfo, DbType, OracleConnection, QueryRow, TableRef,
 };
 use crate::db::ddl::{self, DdlTarget, DescribedObject};
+use crate::db::export::{
+    export_in_memory_csv, format_bytes, format_count, temp_export_path, CsvEstimate,
+    CsvExportPhase, CsvExportState, ExportCancelGate, ExportMsg, ExportSource,
+    ESTIMATE_SAMPLE_ROWS, EXPORT_BUF_BYTES,
+};
 use crate::db::metadata::{self, MetaKind, MetaMsg, MetaRequest, MetadataStore};
 use crate::db::perf::{self, PerfHistory, PerfSnapshot};
 use crate::db::postgres::{pg_quote_ident, PgConnection};
@@ -1493,6 +1498,10 @@ pub struct Session {
     pub perf_loading: bool,
     /// Shared latest request sequence so superseded rapid F6 cursor moves skip DB work.
     pub perf_latest_seq: Arc<AtomicU64>,
+    /// Active CSV export popup state (estimation, delimiter picker, streaming progress).
+    pub csv_export: Option<CsvExportState>,
+    /// Monotonic request id for CSV export jobs (stale worker messages dropped).
+    pub export_req_seq: u64,
 }
 
 /// One schema/user node in the F12 explorer tree.
@@ -2359,6 +2368,8 @@ impl Session {
             perf_fallback_cache: HashSet::new(),
             perf_loading: false,
             perf_latest_seq: Arc::new(AtomicU64::new(0)),
+            csv_export: None,
+            export_req_seq: 0,
         }
     }
 }
@@ -2418,6 +2429,7 @@ pub fn transpose_query_row_filtered(qr: &QueryRow, differences_only: bool) -> Qu
         // Source row count, not transposed row count (transposed rows are
         // original columns). Viewers use this for "N rows loaded".
         total_fetched: qr.total_fetched,
+        raw_meta: Default::default(),
     }
 }
 
@@ -2547,6 +2559,11 @@ pub struct SessionManager {
     f2plan_tx: Sender<F2PlanMsg>,
     cat_rx: Receiver<CatMsg>,
     cat_tx: Sender<CatMsg>,
+    export_rx: Receiver<ExportMsg>,
+    export_tx: Sender<ExportMsg>,
+    /// Active `.frog.*.tmp` staging files keyed by `(sid, req_seq)` so clean
+    /// shutdown can remove any in-flight temp files before process exit.
+    active_export_tmps: Arc<Mutex<HashMap<(usize, u64), PathBuf>>>,
     conn_map: Arc<Mutex<HashMap<usize, Arc<dyn DbConnection>>>>,
     /// Maximum number of query-history entries kept per session.
     pub max_history: usize,
@@ -2638,6 +2655,7 @@ impl SessionManager {
         let (f2stx, f2srx) = mpsc::channel();
         let (f2ptx, f2prx) = mpsc::channel();
         let (cattx, catrx) = mpsc::channel();
+        let (exptx, exprx) = mpsc::channel();
         let sessions = vec![Session::new(1)];
         Self {
             sessions,
@@ -2663,6 +2681,9 @@ impl SessionManager {
             f2plan_tx: f2ptx,
             cat_rx: catrx,
             cat_tx: cattx,
+            export_rx: exprx,
+            export_tx: exptx,
+            active_export_tmps: Arc::new(Mutex::new(HashMap::new())),
             conn_map: Arc::new(Mutex::new(HashMap::new())),
             max_history: 1000,
             max_results_per_session: 200,
@@ -2722,6 +2743,7 @@ impl SessionManager {
                 || s.sql_debounce_until.is_some()
                 || s.explorer_debounce_until.is_some()
                 || s.status_message_since.is_some()
+                || s.csv_export.as_ref().is_some_and(|e| e.is_busy())
         })
     }
 
@@ -2749,19 +2771,7 @@ impl SessionManager {
         self.sessions[idx].set_status(msg.clone());
         let result_tx = self.result_tx.clone();
         let page_size = self.sessions[idx].page_size;
-        let err_row = QueryRow {
-            columns: vec![],
-            rows: vec![],
-            truncated: false,
-            elapsed_ms: 0,
-            is_error: true,
-            error_msg: Some(msg),
-            rows_affected: None,
-            page_offset: 0,
-            page_size,
-            byte_count: 0,
-            total_fetched: 0,
-        };
+        let err_row = QueryRow::error(msg, 0, 0, page_size);
         let _ = result_tx.send((id, seq, err_row, true));
     }
 
@@ -3269,13 +3279,12 @@ impl SessionManager {
                     sess.query_history.push(trimmed.clone());
                     if crate::db::connection::is_paginatable_query_for(active_db_type, &trimmed) {
                         sess.last_sql = Some(trimmed);
-                    } else if !crate::db::connection::is_query_sql_for(
-                        active_db_type,
-                        &trimmed,
-                    ) {
-                        // DML/DDL/COMMIT etc. invalidate the stale SELECT so
-                        // Ctrl+F can't page a query that's no longer current.
-                        // (RETURNING DML keeps last_sql: it still pages.)
+                    } else {
+                        // Any non-paginatable statement (DML/DDL/COMMIT, SHOW,
+                        // EXPLAIN, DESCRIBE, DML ... RETURNING, SELECT ... FOR
+                        // UPDATE) invalidates the previous SELECT so neither
+                        // Ctrl+F paging nor Results CSV export can silently
+                        // run a stale earlier query.
                         sess.last_sql = None;
                     }
                 }
@@ -3349,19 +3358,12 @@ impl SessionManager {
                     }
                 }
             } else {
-                let err = QueryRow {
-                    columns: vec![],
-                    rows: vec![],
-                    truncated: false,
-                    elapsed_ms: 0,
-                    is_error: true,
-                    error_msg: Some("Not connected. Use Ctrl+O to connect.".into()),
-                    rows_affected: None,
-                    page_offset: 0,
+                let err = QueryRow::error(
+                    "Not connected. Use Ctrl+O to connect.".into(),
+                    0,
+                    0,
                     page_size,
-                    byte_count: 0,
-                    total_fetched: 0,
-                };
+                );
                 let _ = result_tx.send((id, seq, err, true));
             }
         });
@@ -3469,6 +3471,585 @@ impl SessionManager {
         self.fetch_next_page();
     }
 
+    // ---------------- CSV export (streaming, bounded RAM) ----------------
+
+    /// Target for pressing `e` in the F12 DB explorer: row-bearing objects
+    /// (tables, views, mviews, foreign tables), or a column's parent table.
+    pub fn explorer_export_target(&self) -> Option<ExportSource> {
+        let (sidx, gidx, tidx) = self.cursor_object_idx()?;
+        let sess = &self.sessions[self.active_idx];
+        let schema = sess.explorer_schemas.get(sidx)?.name.clone();
+        let obj = self.object_ref(sidx, gidx, tidx)?;
+        if matches!(
+            obj.kind.as_str(),
+            "TABLE" | "VIEW" | "MVIEW" | "FOREIGN TABLE"
+        ) {
+            Some(ExportSource::Table {
+                schema,
+                name: obj.name.clone(),
+                kind: obj.kind.clone(),
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Target for pressing `e` in the main Results pane. Prefers streaming
+    /// the full query from the database when connected and paginatable; falls
+    /// back to exporting the loaded in-memory result set (with SQL NULLs and
+    /// bounded untruncated cell values restored).
+    pub fn results_export_target(&self) -> Option<ExportSource> {
+        let sess = &self.sessions[self.active_idx];
+        let last = sess.results.last()?;
+        if last.is_error || last.columns.is_empty() {
+            return None;
+        }
+        let db_type = self.active_db_type();
+        if sess.is_connected {
+            if let Some(ref sql) = sess.last_sql {
+                if crate::db::connection::is_paginatable_query_for(db_type, sql) {
+                    let label = crate::db::export::infer_table_name_from_sql(sql)
+                        .unwrap_or_else(|| "query_result".into());
+                    return Some(ExportSource::Query {
+                        sql: sql.clone(),
+                        label,
+                    });
+                }
+            }
+        }
+        let label = sess
+            .last_sql
+            .as_deref()
+            .and_then(crate::db::export::infer_table_name_from_sql)
+            .unwrap_or_else(|| "query_result".into());
+        let (rows, cell_warning) = last.raw_meta.reconstruct_csv_rows(&last.rows);
+        let partial_warning = if last.truncated {
+            if !sess.is_connected {
+                Some(format!(
+                    "Partial export: only {} loaded rows — reconnect for full export",
+                    rows.len()
+                ))
+            } else {
+                Some(format!(
+                    "Partial export: only {} loaded rows (query not re-runnable)",
+                    rows.len()
+                ))
+            }
+        } else {
+            None
+        };
+        let warning = match (partial_warning, cell_warning) {
+            (Some(p), Some(c)) => Some(format!("{}; {}", p, c)),
+            (Some(p), None) => Some(p),
+            (None, Some(c)) => Some(c),
+            (None, None) => None,
+        };
+        Some(ExportSource::InMemory {
+            label,
+            columns: last.columns.clone(),
+            rows,
+            warning,
+        })
+    }
+
+    /// Open the centered CSV export popup and begin counting rows + sampling
+    /// file size (or jump straight to Configure for in-memory results).
+    pub fn start_csv_export_estimate(&mut self, source: ExportSource) {
+        let idx = self.active_idx;
+        if self.sessions[idx].pending_query || self.sessions[idx].paging {
+            self.sessions[idx].set_status("Wait for running query to finish before exporting");
+            return;
+        }
+        self.sessions[idx].export_req_seq = self.sessions[idx].export_req_seq.wrapping_add(1);
+        let req_seq = self.sessions[idx].export_req_seq;
+        let sid = self.sessions[idx].id;
+
+        if let ExportSource::InMemory {
+            ref columns,
+            ref rows,
+            ..
+        } = source
+        {
+            let estimate = CsvEstimate {
+                row_count: rows.len() as u64,
+                columns: columns.clone(),
+                sample_rows: rows.clone(),
+                exact_size: true,
+                elapsed_ms: 0,
+            };
+            let mut st = CsvExportState::new(req_seq, source);
+            st.phase = CsvExportPhase::Configure { estimate };
+            self.sessions[idx].csv_export = Some(st);
+            self.ui_dirty = true;
+            return;
+        }
+
+        let db_type = self.active_db_type();
+        let (Some(select_sql), Some(count_sql)) =
+            (source.select_sql(db_type), source.count_sql(db_type))
+        else {
+            self.sessions[idx].set_status("Nothing to export");
+            return;
+        };
+
+        let conn_opt = self
+            .conn_map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&sid)
+            .cloned();
+        let Some(conn) = conn_opt else {
+            self.sessions[idx].set_status("Not connected. Use Ctrl+O to connect.");
+            return;
+        };
+
+        let st = CsvExportState::new(req_seq, source);
+        let cancel = st.cancel.clone();
+        let cancel_gate = st.cancel_gate.clone();
+        self.sessions[idx].csv_export = Some(st);
+        self.ui_dirty = true;
+
+        let exec_lock = self.sessions[idx].exec_lock.clone();
+        let export_tx = self.export_tx.clone();
+        thread::spawn(move || {
+            if cancel.load(Ordering::SeqCst) {
+                return;
+            }
+            let _guard = exec_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(_db_guard) = ExportCancelGate::enter_db(&cancel_gate, &cancel) else {
+                return;
+            };
+            let stage_tx = export_tx.clone();
+            let result = conn
+                .estimate_csv_export(
+                    &select_sql,
+                    &count_sql,
+                    ESTIMATE_SAMPLE_ROWS,
+                    &cancel,
+                    &mut |stage| {
+                        let _ = stage_tx.send(ExportMsg::EstimateProgress {
+                            sid,
+                            req_seq,
+                            stage,
+                        });
+                    },
+                )
+                .map_err(|e| e.to_string());
+            drop(_db_guard);
+            let _ = export_tx.send(ExportMsg::Estimated {
+                sid,
+                req_seq,
+                result,
+            });
+        });
+    }
+
+    /// Validate output path and start streaming rows to disk via a temp sibling file.
+    pub fn begin_csv_export_write(&mut self) {
+        let idx = self.active_idx;
+        let (req_seq, source, delimiter, final_path, estimate, cancel, cancel_gate) = {
+            let Some(ref mut st) = self.sessions[idx].csv_export else {
+                return;
+            };
+            let estimate = match &st.phase {
+                CsvExportPhase::Configure { estimate } => estimate.clone(),
+                _ => return,
+            };
+            let final_path = match st.resolve_output_path() {
+                Ok(p) => p,
+                Err(msg) => {
+                    st.validation_error = Some(msg);
+                    self.ui_dirty = true;
+                    return;
+                }
+            };
+            let delimiter = st.active_delimiter();
+            st.validation_error = None;
+            st.cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            st.cancel_gate = ExportCancelGate::new();
+            st.started_at = std::time::Instant::now();
+            (
+                st.req_seq,
+                st.source.clone(),
+                delimiter,
+                final_path,
+                estimate,
+                st.cancel.clone(),
+                st.cancel_gate.clone(),
+            )
+        };
+
+        let sid = self.sessions[idx].id;
+        let target_path = final_path.display().to_string();
+
+        if let Some(ref mut st) = self.sessions[idx].csv_export {
+            st.phase = CsvExportPhase::Exporting {
+                estimate,
+                delimiter,
+                target_path: target_path.clone(),
+                rows_written: 0,
+                bytes_written: 0,
+            };
+        }
+        self.ui_dirty = true;
+
+        let tmp_path = temp_export_path(&final_path, req_seq);
+        let export_tx = self.export_tx.clone();
+        let active_tmps = self.active_export_tmps.clone();
+
+        match source {
+            ExportSource::InMemory { columns, rows, .. } => {
+                thread::spawn(move || {
+                    if cancel.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    active_tmps
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert((sid, req_seq), tmp_path.clone());
+                    let run = (|| -> anyhow::Result<crate::db::export::CsvExportStats> {
+                        let file = std::fs::File::create(&tmp_path).map_err(|e| {
+                            anyhow::anyhow!("Cannot create '{}': {}", final_path.display(), e)
+                        })?;
+                        let mut writer = std::io::BufWriter::with_capacity(EXPORT_BUF_BYTES, file);
+                        let mut last_send = std::time::Instant::now();
+                        let stats = export_in_memory_csv(
+                            &columns,
+                            &rows,
+                            delimiter,
+                            &mut writer,
+                            &cancel,
+                            &mut |rows_written, bytes_written| {
+                                if last_send.elapsed().as_millis() >= 100 {
+                                    let _ = export_tx.send(ExportMsg::Progress {
+                                        sid,
+                                        req_seq,
+                                        rows_written,
+                                        bytes_written,
+                                    });
+                                    last_send = std::time::Instant::now();
+                                }
+                            },
+                        )?;
+                        use std::io::Write;
+                        writer.flush()?;
+                        drop(writer);
+                        if cancel.load(Ordering::SeqCst) {
+                            anyhow::bail!("Export cancelled");
+                        }
+                        std::fs::rename(&tmp_path, &final_path).map_err(|e| {
+                            anyhow::anyhow!(
+                                "Failed to finalize '{}': {}",
+                                final_path.display(),
+                                e
+                            )
+                        })?;
+                        Ok(stats)
+                    })();
+                    if run.is_err() {
+                        let _ = std::fs::remove_file(&tmp_path);
+                    }
+                    active_tmps
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&(sid, req_seq));
+                    let _ = export_tx.send(ExportMsg::Finished {
+                        sid,
+                        req_seq,
+                        path: target_path,
+                        result: run.map_err(|e| e.to_string()),
+                    });
+                });
+            }
+            src => {
+                let db_type = self.active_db_type();
+                let Some(select_sql) = src.select_sql(db_type) else {
+                    if let Some(ref mut st) = self.sessions[idx].csv_export {
+                        st.phase = CsvExportPhase::Error {
+                            message: "Could not build SELECT statement for export".into(),
+                        };
+                    }
+                    return;
+                };
+                let conn_opt = self
+                    .conn_map
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&sid)
+                    .cloned();
+                let Some(conn) = conn_opt else {
+                    if let Some(ref mut st) = self.sessions[idx].csv_export {
+                        st.phase = CsvExportPhase::Error {
+                            message: "Not connected. Use Ctrl+O to connect.".into(),
+                        };
+                    }
+                    return;
+                };
+                let exec_lock = self.sessions[idx].exec_lock.clone();
+                thread::spawn(move || {
+                    if cancel.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let _guard = exec_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(_db_guard) = ExportCancelGate::enter_db(&cancel_gate, &cancel) else {
+                        return;
+                    };
+                    active_tmps
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert((sid, req_seq), tmp_path.clone());
+                    let run = (|| -> anyhow::Result<crate::db::export::CsvExportStats> {
+                        let file = std::fs::File::create(&tmp_path).map_err(|e| {
+                            anyhow::anyhow!("Cannot create '{}': {}", final_path.display(), e)
+                        })?;
+                        let mut writer = std::io::BufWriter::with_capacity(EXPORT_BUF_BYTES, file);
+                        let mut last_send = std::time::Instant::now();
+                        let stats = conn.export_csv_streaming(
+                            &select_sql,
+                            delimiter,
+                            &mut writer,
+                            &cancel,
+                            &mut |rows_written, bytes_written| {
+                                if last_send.elapsed().as_millis() >= 100 {
+                                    let _ = export_tx.send(ExportMsg::Progress {
+                                        sid,
+                                        req_seq,
+                                        rows_written,
+                                        bytes_written,
+                                    });
+                                    last_send = std::time::Instant::now();
+                                }
+                            },
+                        )?;
+                        use std::io::Write;
+                        writer.flush()?;
+                        drop(writer);
+                        if cancel.load(Ordering::SeqCst) {
+                            anyhow::bail!("Export cancelled");
+                        }
+                        std::fs::rename(&tmp_path, &final_path).map_err(|e| {
+                            anyhow::anyhow!(
+                                "Failed to finalize '{}': {}",
+                                final_path.display(),
+                                e
+                            )
+                        })?;
+                        Ok(stats)
+                    })();
+                    drop(_db_guard);
+                    if run.is_err() {
+                        let _ = std::fs::remove_file(&tmp_path);
+                    }
+                    active_tmps
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&(sid, req_seq));
+                    let _ = export_tx.send(ExportMsg::Finished {
+                        sid,
+                        req_seq,
+                        path: target_path,
+                        result: run.map_err(|e| e.to_string()),
+                    });
+                });
+            }
+        }
+    }
+
+    /// Cancel an in-flight CSV estimation or streaming export and close the popup.
+    /// Synchronizes through `cancel_gate` so `conn.cancel_query()` can never
+    /// hit a prior operation ahead of `exec_lock` or a subsequent user query.
+    pub fn cancel_csv_export(&mut self) {
+        let idx = self.active_idx;
+        let sid = self.sessions[idx].id;
+        let cancel_info = if let Some(ref st) = self.sessions[idx].csv_export {
+            st.cancel.store(true, Ordering::SeqCst);
+            if st.is_busy() {
+                Some(st.cancel_gate.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(gate) = cancel_info {
+            let conn_opt = self
+                .conn_map
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&sid)
+                .cloned();
+            if let Some(conn) = conn_opt {
+                thread::spawn(move || {
+                    ExportCancelGate::cancel_if_in_db(&gate, || {
+                        let _ = conn.cancel_query();
+                    });
+                });
+            }
+        }
+        // Bump sequence so late messages from the cancelled worker are ignored.
+        self.sessions[idx].export_req_seq = self.sessions[idx].export_req_seq.wrapping_add(1);
+        self.sessions[idx].csv_export = None;
+        self.sessions[idx].set_status("CSV export cancelled");
+        self.ui_dirty = true;
+    }
+
+    /// Cancel every in-flight CSV export across all tabs and remove any
+    /// lingering `.frog.*.tmp` staging files before the process exits.
+    pub fn shutdown_exports(&mut self) {
+        for sess in &mut self.sessions {
+            if let Some(ref st) = sess.csv_export {
+                st.cancel.store(true, Ordering::SeqCst);
+            }
+            sess.csv_export = None;
+        }
+        let leftover: Vec<PathBuf> = self
+            .active_export_tmps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, p)| p)
+            .collect();
+        for p in leftover {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    /// Close the CSV export popup (posting a completion summary if Done).
+    pub fn close_csv_export(&mut self) {
+        let idx = self.active_idx;
+        let summary = match self.sessions[idx].csv_export.as_ref().map(|e| &e.phase) {
+            Some(CsvExportPhase::Done { path, stats, .. }) => Some(format!(
+                "Exported {} rows ({}) to {}",
+                format_count(stats.rows_written),
+                format_bytes(stats.bytes_written),
+                path
+            )),
+            _ => None,
+        };
+        self.sessions[idx].export_req_seq = self.sessions[idx].export_req_seq.wrapping_add(1);
+        self.sessions[idx].csv_export = None;
+        if let Some(msg) = summary {
+            self.sessions[idx].set_status(msg);
+        }
+        self.ui_dirty = true;
+    }
+
+    /// Poll background CSV export worker messages and apply matching updates.
+    pub fn poll_export(&mut self) {
+        while let Ok(msg) = self.export_rx.try_recv() {
+            self.ui_dirty = true;
+            match msg {
+                ExportMsg::EstimateProgress {
+                    sid,
+                    req_seq,
+                    stage,
+                } => {
+                    let Some(idx) = self.sessions.iter().position(|s| s.id == sid) else {
+                        continue;
+                    };
+                    if self.sessions[idx].export_req_seq != req_seq {
+                        continue;
+                    }
+                    let Some(ref mut st) = self.sessions[idx].csv_export else {
+                        continue;
+                    };
+                    if st.req_seq != req_seq {
+                        continue;
+                    }
+                    if let CsvExportPhase::Estimating { stage: cur } = &mut st.phase {
+                        *cur = stage;
+                    }
+                }
+                ExportMsg::Estimated {
+                    sid,
+                    req_seq,
+                    result,
+                } => {
+                    let Some(idx) = self.sessions.iter().position(|s| s.id == sid) else {
+                        continue;
+                    };
+                    if self.sessions[idx].export_req_seq != req_seq {
+                        continue;
+                    }
+                    let Some(ref mut st) = self.sessions[idx].csv_export else {
+                        continue;
+                    };
+                    if st.req_seq != req_seq {
+                        continue;
+                    }
+                    match result {
+                        Ok(estimate) => {
+                            st.phase = CsvExportPhase::Configure { estimate };
+                        }
+                        Err(message) => {
+                            st.phase = CsvExportPhase::Error { message };
+                        }
+                    }
+                }
+                ExportMsg::Progress {
+                    sid,
+                    req_seq,
+                    rows_written,
+                    bytes_written,
+                } => {
+                    let Some(idx) = self.sessions.iter().position(|s| s.id == sid) else {
+                        continue;
+                    };
+                    if self.sessions[idx].export_req_seq != req_seq {
+                        continue;
+                    }
+                    let Some(ref mut st) = self.sessions[idx].csv_export else {
+                        continue;
+                    };
+                    if st.req_seq != req_seq {
+                        continue;
+                    }
+                    if let CsvExportPhase::Exporting {
+                        rows_written: r,
+                        bytes_written: b,
+                        ..
+                    } = &mut st.phase
+                    {
+                        *r = rows_written;
+                        *b = bytes_written;
+                    }
+                }
+                ExportMsg::Finished {
+                    sid,
+                    req_seq,
+                    path,
+                    result,
+                } => {
+                    let Some(idx) = self.sessions.iter().position(|s| s.id == sid) else {
+                        continue;
+                    };
+                    if self.sessions[idx].export_req_seq != req_seq {
+                        continue;
+                    }
+                    let Some(ref mut st) = self.sessions[idx].csv_export else {
+                        continue;
+                    };
+                    if st.req_seq != req_seq {
+                        continue;
+                    }
+                    let delimiter = st.active_delimiter();
+                    match result {
+                        Ok(stats) => {
+                            st.phase = CsvExportPhase::Done {
+                                path,
+                                delimiter,
+                                stats,
+                            };
+                        }
+                        Err(message) => {
+                            st.phase = CsvExportPhase::Error { message };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Whether a backend error message indicates a user-requested cancellation.
     pub fn is_cancelled_msg(msg: &str) -> bool {
         msg == "Query cancelled"
@@ -3480,6 +4061,14 @@ impl SessionManager {
     }
 
     pub fn cancel_query(&mut self) {
+        if self.sessions[self.active_idx]
+            .csv_export
+            .as_ref()
+            .is_some_and(|e| e.is_busy())
+        {
+            self.cancel_csv_export();
+            return;
+        }
         let id = self.sessions[self.active_idx].id;
 
         if !self.sessions[self.active_idx].pending_query
@@ -3655,6 +4244,8 @@ impl SessionManager {
                                     qr.page_offset, expected
                                 ));
                             } else {
+                                let base_row = last.rows.len();
+                                last.raw_meta.extend_offset(qr.raw_meta, base_row);
                                 last.rows.extend(qr.rows);
                                 last.truncated = qr.truncated;
                                 last.elapsed_ms += qr.elapsed_ms;
@@ -5831,19 +6422,12 @@ impl SessionManager {
                     }
                     c.execute_query_paged(&sql, offset, Self::EXPLORER_PREVIEW_LIMIT)
                 }
-                None => QueryRow {
-                    columns: vec![],
-                    rows: vec![],
-                    truncated: false,
-                    elapsed_ms: 0,
-                    is_error: true,
-                    error_msg: Some("Not connected. Use Ctrl+O to connect.".into()),
-                    rows_affected: None,
-                    page_offset: offset,
-                    page_size: Self::EXPLORER_PREVIEW_LIMIT,
-                    byte_count: 0,
-                    total_fetched: 0,
-                },
+                None => QueryRow::error(
+                    "Not connected. Use Ctrl+O to connect.".into(),
+                    0,
+                    offset,
+                    Self::EXPLORER_PREVIEW_LIMIT,
+                ),
             };
             let _ = tx.send(ExplorerMsg::Preview {
                 sid,
@@ -6901,6 +7485,7 @@ mod tests {
                 page_offset: offset,
                 page_size: SessionManager::EXPLORER_PREVIEW_LIMIT,
                 byte_count: 0,
+                raw_meta: Default::default(),
             }
         }
 
@@ -7219,6 +7804,7 @@ mod tests {
             page_size: 100,
             byte_count: 0,
             total_fetched: 3,
+            raw_meta: Default::default(),
         });
         // Rect over B..C, rows 1..2 (0-based) — header + TSV, no borders.
         sess.table_selection = Some(TableSelection {
@@ -7717,6 +8303,7 @@ mod tests {
             page_size: 100,
             byte_count: 12,
             total_fetched: 2,
+            raw_meta: Default::default(),
         }
     }
 

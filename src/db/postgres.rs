@@ -1,6 +1,6 @@
 use super::connection::{
     ColumnInfo, DbConnection, DbSessionInfo, DbType, MetaObject, MetaObjectKind, QueryData,
-    QueryRow, TableColumns, TableRef,
+    QueryRow, QueryRowRawMeta, TableColumns, TableRef,
 };
 use super::ddl::{
     format_rich_create_table, DdlTarget, DescribedObject, RichColumn, TableConstraintDdl,
@@ -417,9 +417,11 @@ impl PgConnection {
         };
         let mut columns: Vec<String> = Vec::new();
         let mut rows: Vec<Vec<String>> = Vec::new();
+        let mut raw_meta = QueryRowRawMeta::default();
         let mut byte_count = 0usize;
         let mut truncated = false;
         let mut completed = 0u64;
+        let cap = super::connection::max_value_bytes();
         for msg in messages {
             match msg {
                 postgres::SimpleQueryMessage::RowDescription(desc) => {
@@ -431,13 +433,29 @@ impl PgConnection {
                         truncated = true;
                         continue;
                     }
+                    let row_idx = rows.len();
+                    let keep_meta = row_idx < max_rows;
                     let mut vals = Vec::with_capacity(row.len());
                     for i in 0..row.len() {
                         let s = match row.try_get(i) {
                             Ok(Some(v)) => {
-                                super::connection::truncate_display_value(v.to_string())
+                                if v.len() > cap {
+                                    let disp =
+                                        super::connection::truncate_display_value(v.to_string());
+                                    if keep_meta {
+                                        raw_meta.record_truncated(row_idx, i, v.to_string());
+                                    }
+                                    disp
+                                } else {
+                                    v.to_string()
+                                }
                             }
-                            _ => self.null_display.clone(),
+                            _ => {
+                                if keep_meta {
+                                    raw_meta.record_null(row_idx, i);
+                                }
+                                self.null_display.clone()
+                            }
                         };
                         byte_count += s.len();
                         vals.push(s);
@@ -457,7 +475,17 @@ impl PgConnection {
             }
         }
         let total = rows.len();
-        Ok(((columns, rows, truncated, total, byte_count), completed))
+        Ok((
+            QueryData {
+                columns,
+                rows,
+                truncated,
+                total_fetched: total,
+                byte_count,
+                raw_meta,
+            },
+            completed,
+        ))
     }
 
     pub fn connect(
@@ -623,7 +651,7 @@ impl PgConnection {
                     }
                     PgTxAction::ImplicitBegin | PgTxAction::None => {}
                 }
-                if data.0.is_empty() {
+                if data.columns.is_empty() {
                     let mut row = QueryRow::notice(
                         &format!("Statement executed. Rows affected: {}", completed),
                         elapsed(),
@@ -2169,8 +2197,637 @@ impl DbConnection for PgConnection {
     ) -> anyhow::Result<Vec<TableColumns>> {
         PgConnection::table_columns_batch(self, refs, current_schema)
     }
+    fn estimate_csv_export(
+        &self,
+        select_sql: &str,
+        count_sql: &str,
+        sample_limit: usize,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_stage: &mut dyn FnMut(crate::db::export::EstimateStage),
+    ) -> anyhow::Result<crate::db::export::CsvEstimate> {
+        PgConnection::estimate_csv_export(
+            self,
+            select_sql,
+            count_sql,
+            sample_limit,
+            cancel,
+            on_stage,
+        )
+    }
+    fn export_csv_streaming(
+        &self,
+        select_sql: &str,
+        delimiter: char,
+        writer: &mut dyn std::io::Write,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_progress: &mut dyn FnMut(u64, u64),
+    ) -> anyhow::Result<crate::db::export::CsvExportStats> {
+        PgConnection::export_csv_streaming(
+            self,
+            select_sql,
+            delimiter,
+            writer,
+            cancel,
+            on_progress,
+        )
+    }
     fn db_type(&self) -> DbType {
         DbType::Postgres
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PgCsvColKind {
+    DateOrTimestamp,
+    Money,
+    Number,
+    Other,
+}
+
+fn classify_pg_csv_col(ty: &postgres::types::Type) -> PgCsvColKind {
+    use postgres::types::Type;
+    match *ty {
+        Type::DATE | Type::TIMESTAMP | Type::TIMESTAMPTZ => PgCsvColKind::DateOrTimestamp,
+        Type::MONEY => PgCsvColKind::Money,
+        Type::NUMERIC | Type::FLOAT4 | Type::FLOAT8 | Type::INT2 | Type::INT4 | Type::INT8 => {
+            PgCsvColKind::Number
+        }
+        _ => PgCsvColKind::Other,
+    }
+}
+
+/// Wrap `inner_sql` with explicit `to_char(..., 'YYYY-MM-DD')` for date/timestamp
+/// columns (guarded by `isfinite`) and `::numeric` for `money` columns so `COPY`
+/// and sampling emit exact `.` decimals and `YYYY-MM-DD` dates without mutating
+/// session `DateStyle` / locale.
+///
+/// Returns `Some(inner_sql)` when no date/timestamp/money columns are present,
+/// and `None` when formatting is needed but duplicate column names prevent
+/// referencing them unambiguously in an outer `SELECT`.
+pub(crate) fn pg_csv_formatted_sql(
+    inner_sql: &str,
+    cols: &[(String, PgCsvColKind)],
+) -> Option<String> {
+    let needs_fmt = cols
+        .iter()
+        .any(|(_, k)| matches!(k, PgCsvColKind::DateOrTimestamp | PgCsvColKind::Money));
+    if !needs_fmt {
+        return Some(inner_sql.to_string());
+    }
+    let mut seen = std::collections::HashSet::with_capacity(cols.len());
+    for (name, _) in cols {
+        if !seen.insert(name.as_str()) {
+            return None;
+        }
+    }
+    let exprs: Vec<String> = cols
+        .iter()
+        .map(|(name, kind)| {
+            let q = pg_quote_ident(name);
+            match kind {
+                PgCsvColKind::DateOrTimestamp => {
+                    format!(
+                        "CASE WHEN isfinite({q}) THEN to_char({q}, 'YYYY-MM-DD') ELSE {q}::text END AS {q}"
+                    )
+                }
+                PgCsvColKind::Money => format!("{q}::numeric AS {q}"),
+                PgCsvColKind::Number | PgCsvColKind::Other => q,
+            }
+        })
+        .collect();
+    Some(format!(
+        "SELECT {} FROM ({}\n) AS _frog_csv_fmt",
+        exprs.join(", "),
+        inner_sql
+    ))
+}
+
+fn format_pg_csv_cell(raw: &str, kind: PgCsvColKind) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    match kind {
+        PgCsvColKind::DateOrTimestamp => crate::db::export::extract_iso_ymd(raw).to_string(),
+        PgCsvColKind::Number => crate::db::export::normalize_csv_number(raw),
+        PgCsvColKind::Money => crate::db::export::normalize_pg_money(raw),
+        PgCsvColKind::Other => raw.to_string(),
+    }
+}
+
+impl PgConnection {
+    pub fn estimate_csv_export(
+        &self,
+        select_sql: &str,
+        count_sql: &str,
+        sample_limit: usize,
+        cancel: &AtomicBool,
+        on_stage: &mut dyn FnMut(crate::db::export::EstimateStage),
+    ) -> anyhow::Result<crate::db::export::CsvEstimate> {
+        use std::time::Instant;
+
+        let start = Instant::now();
+        let inner = select_sql.trim().trim_end_matches(';').trim();
+        let mut client = self
+            .client
+            .lock()
+            .map_err(|e| anyhow::anyhow!("connection locked: {}", e))?;
+        let use_sp = self.in_tx.load(Ordering::SeqCst);
+        if use_sp {
+            client
+                .batch_execute("SAVEPOINT _frog_csv_sp")
+                .map_err(|e| anyhow::anyhow!("{}", verbose_pg_error(&e)))?;
+        }
+        let finish_sp = |c: &mut postgres::Client, ok: bool| {
+            if use_sp {
+                if ok {
+                    let _ = c.batch_execute("RELEASE SAVEPOINT _frog_csv_sp");
+                } else {
+                    let _ = c.batch_execute("ROLLBACK TO SAVEPOINT _frog_csv_sp");
+                    let _ = c.batch_execute("RELEASE SAVEPOINT _frog_csv_sp");
+                }
+            }
+        };
+
+        let col_specs: Vec<(String, PgCsvColKind)> = match client.prepare(inner) {
+            Ok(stmt) => stmt
+                .columns()
+                .iter()
+                .map(|c| (c.name().to_string(), classify_pg_csv_col(c.type_())))
+                .collect(),
+            Err(e) => {
+                finish_sp(&mut client, false);
+                return Err(anyhow::anyhow!("{}", verbose_pg_error(&e)));
+            }
+        };
+        let col_kinds: Vec<PgCsvColKind> = col_specs.iter().map(|(_, k)| *k).collect();
+        let formatted_sql = pg_csv_formatted_sql(inner, &col_specs);
+        let sample_base = formatted_sql.as_deref().unwrap_or(inner);
+        let sample_sql = format!(
+            "SELECT * FROM ({}\n) AS _frog_sample LIMIT {}",
+            sample_base,
+            sample_limit.saturating_add(1)
+        );
+        let need_rust_fmt = formatted_sql.is_none();
+        let prev_datestyle: Option<String> = if need_rust_fmt {
+            if use_sp {
+                let msgs = match client.simple_query("SHOW DateStyle") {
+                    Ok(m) => m,
+                    Err(e) => {
+                        finish_sp(&mut client, false);
+                        return Err(anyhow::anyhow!("{}", verbose_pg_error(&e)));
+                    }
+                };
+                let prior = msgs.into_iter().find_map(|m| match m {
+                    postgres::SimpleQueryMessage::Row(r) => {
+                        r.try_get(0).ok().flatten().map(|s| s.to_string())
+                    }
+                    _ => None,
+                });
+                if let Err(e) = client.batch_execute("SET LOCAL DateStyle = 'ISO, YMD'") {
+                    finish_sp(&mut client, false);
+                    return Err(anyhow::anyhow!("{}", verbose_pg_error(&e)));
+                }
+                prior
+            } else {
+                // Plain `BEGIN` (not READ ONLY) so volatile/writable SELECTs
+                // like `SELECT nextval('s')` still work.
+                if let Err(e) = client.batch_execute("BEGIN") {
+                    return Err(anyhow::anyhow!("{}", verbose_pg_error(&e)));
+                }
+                if let Err(e) = client.batch_execute("SET LOCAL DateStyle = 'ISO, YMD'") {
+                    let _ = client.batch_execute("ROLLBACK");
+                    return Err(anyhow::anyhow!("{}", verbose_pg_error(&e)));
+                }
+                None
+            }
+        } else {
+            None
+        };
+        let restore_datestyle = |c: &mut postgres::Client, ok: bool| {
+            if need_rust_fmt {
+                if use_sp {
+                    if let Some(ref ds) = prev_datestyle {
+                        let escaped = ds.replace('\'', "''");
+                        let _ = c.batch_execute(&format!("SET LOCAL DateStyle = '{}'", escaped));
+                    }
+                } else if ok {
+                    let _ = c.batch_execute("COMMIT");
+                } else {
+                    let _ = c.batch_execute("ROLLBACK");
+                }
+            }
+            finish_sp(c, ok);
+        };
+
+        let messages = match client.simple_query(&sample_sql) {
+            Ok(msgs) => msgs,
+            Err(e) => {
+                restore_datestyle(&mut client, false);
+                return Err(anyhow::anyhow!("{}", verbose_pg_error(&e)));
+            }
+        };
+
+        let mut columns: Vec<String> = Vec::new();
+        let mut sample_rows: Vec<Vec<String>> = Vec::new();
+        let mut sample_bytes = 0usize;
+        let mut has_more = false;
+        for msg in messages {
+            if cancel.load(Ordering::Relaxed) {
+                restore_datestyle(&mut client, false);
+                anyhow::bail!("Export cancelled");
+            }
+            match msg {
+                postgres::SimpleQueryMessage::RowDescription(desc) => {
+                    columns = desc.iter().map(|c| c.name().to_string()).collect();
+                }
+                postgres::SimpleQueryMessage::Row(row) => {
+                    if sample_rows.len() >= sample_limit
+                        || sample_bytes >= crate::db::export::MAX_SAMPLE_BYTES
+                    {
+                        has_more = true;
+                        continue;
+                    }
+                    let mut vals = Vec::with_capacity(row.len());
+                    for i in 0..row.len() {
+                        let s = match row.try_get(i) {
+                            Ok(Some(v)) => {
+                                let kind = col_kinds.get(i).copied().unwrap_or(PgCsvColKind::Other);
+                                format_pg_csv_cell(v, kind)
+                            }
+                            _ => String::new(),
+                        };
+                        sample_bytes = sample_bytes.saturating_add(s.len());
+                        vals.push(s);
+                    }
+                    sample_rows.push(vals);
+                }
+                _ => {}
+            }
+        }
+
+        if !has_more {
+            restore_datestyle(&mut client, true);
+            return Ok(crate::db::export::CsvEstimate {
+                row_count: sample_rows.len() as u64,
+                columns,
+                sample_rows,
+                exact_size: true,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+            });
+        }
+
+        if cancel.load(Ordering::Relaxed) {
+            restore_datestyle(&mut client, false);
+            anyhow::bail!("Export cancelled");
+        }
+
+        let avg_row_bytes = if sample_rows.is_empty() {
+            0
+        } else {
+            let total: usize = sample_rows
+                .iter()
+                .map(|r| crate::db::export::csv_record_bytes(r, ','))
+                .sum();
+            total / sample_rows.len()
+        };
+        on_stage(crate::db::export::EstimateStage::CountingRows {
+            sampled_rows: sample_rows.len(),
+            avg_row_bytes,
+        });
+
+        let count_msgs = match client.simple_query(count_sql) {
+            Ok(msgs) => msgs,
+            Err(e) => {
+                restore_datestyle(&mut client, false);
+                return Err(anyhow::anyhow!("{}", verbose_pg_error(&e)));
+            }
+        };
+        let mut count_str = None;
+        for msg in count_msgs {
+            if let postgres::SimpleQueryMessage::Row(row) = msg {
+                if let Ok(Some(v)) = row.try_get(0) {
+                    count_str = Some(v.to_string());
+                    break;
+                }
+            }
+        }
+        restore_datestyle(&mut client, true);
+        let raw = count_str.unwrap_or_else(|| "0".into());
+        let row_count: u64 = raw
+            .trim()
+            .parse::<u64>()
+            .map_err(|e| anyhow::anyhow!("Invalid row count '{}': {}", raw, e))?;
+
+        Ok(crate::db::export::CsvEstimate {
+            row_count,
+            columns,
+            sample_rows,
+            exact_size: false,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+        })
+    }
+
+    pub fn export_csv_streaming(
+        &self,
+        select_sql: &str,
+        delimiter: char,
+        writer: &mut dyn std::io::Write,
+        cancel: &AtomicBool,
+        on_progress: &mut dyn FnMut(u64, u64),
+    ) -> anyhow::Result<crate::db::export::CsvExportStats> {
+        use crate::db::export::{
+            pg_copy_delimiter_sql, write_csv_field, write_csv_record, CountingWriter,
+            CsvExportStats, CsvRowCounter, EXPORT_BUF_BYTES,
+        };
+        use std::io::{Read, Write};
+        use std::time::Instant;
+
+        let start = Instant::now();
+        let inner = select_sql.trim().trim_end_matches(';').trim();
+
+        let mut client = self
+            .client
+            .lock()
+            .map_err(|e| anyhow::anyhow!("connection locked: {}", e))?;
+        let use_sp = self.in_tx.load(Ordering::SeqCst);
+        if use_sp {
+            client
+                .batch_execute("SAVEPOINT _frog_csv_sp")
+                .map_err(|e| anyhow::anyhow!("{}", verbose_pg_error(&e)))?;
+        }
+        let finish_sp = |c: &mut postgres::Client, ok: bool| {
+            if use_sp {
+                if ok {
+                    let _ = c.batch_execute("RELEASE SAVEPOINT _frog_csv_sp");
+                } else {
+                    let _ = c.batch_execute("ROLLBACK TO SAVEPOINT _frog_csv_sp");
+                    let _ = c.batch_execute("RELEASE SAVEPOINT _frog_csv_sp");
+                }
+            }
+        };
+
+        let col_specs: Vec<(String, PgCsvColKind)> = match client.prepare(inner) {
+            Ok(stmt) => stmt
+                .columns()
+                .iter()
+                .map(|c| (c.name().to_string(), classify_pg_csv_col(c.type_())))
+                .collect(),
+            Err(e) => {
+                finish_sp(&mut client, false);
+                return Err(anyhow::anyhow!("{}", verbose_pg_error(&e)));
+            }
+        };
+        let col_kinds: Vec<PgCsvColKind> = col_specs.iter().map(|(_, k)| *k).collect();
+        let formatted_sql = pg_csv_formatted_sql(inner, &col_specs);
+
+        // Primary fast path: COPY (...) TO STDOUT WITH (FORMAT csv, HEADER true, DELIMITER ...)
+        if let (Some(delim_lit), Some(fmt_sql)) =
+            (pg_copy_delimiter_sql(delimiter), formatted_sql.as_deref())
+        {
+            let copy_sql = format!(
+                "COPY ({}\n) TO STDOUT WITH (FORMAT csv, HEADER true, DELIMITER {})",
+                fmt_sql, delim_lit
+            );
+
+            let copy_outcome = (|| -> anyhow::Result<CsvExportStats> {
+                let mut reader = client
+                    .copy_out(&copy_sql)
+                    .map_err(|e| anyhow::anyhow!("{}", verbose_pg_error(&e)))?;
+
+                let mut buf = vec![0u8; EXPORT_BUF_BYTES];
+                let mut counter = CsvRowCounter::new();
+                let mut bytes_written = 0u64;
+                let mut last_report = Instant::now();
+                let mut cancelled = false;
+                let mut cancel_sent = false;
+                let mut io_err: Option<anyhow::Error> = None;
+
+                loop {
+                    if !cancel_sent && cancel.load(Ordering::Relaxed) {
+                        cancelled = true;
+                        cancel_sent = true;
+                        // `cancel_query` uses `self.cancel_token` (outside `self.client` mutex).
+                        let _ = self.cancel_query();
+                    }
+                    match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if cancelled || io_err.is_some() {
+                                // Drain remaining copy stream to keep wire protocol clean.
+                                continue;
+                            }
+                            if let Err(e) = writer.write_all(&buf[..n]) {
+                                io_err = Some(e.into());
+                                if !cancel_sent {
+                                    cancel_sent = true;
+                                    let _ = self.cancel_query();
+                                }
+                                continue;
+                            }
+                            counter.feed(&buf[..n]);
+                            bytes_written = bytes_written.saturating_add(n as u64);
+                            if last_report.elapsed().as_millis() >= 100 {
+                                on_progress(counter.rows(), bytes_written);
+                                last_report = Instant::now();
+                            }
+                        }
+                        Err(e) => {
+                            if !cancelled && io_err.is_none() {
+                                io_err = Some(anyhow::anyhow!("COPY stream error: {}", e));
+                            }
+                            break;
+                        }
+                    }
+                }
+                drop(reader);
+
+                if cancelled {
+                    anyhow::bail!("Export cancelled");
+                }
+                if let Some(e) = io_err {
+                    return Err(e);
+                }
+                writer.flush()?;
+                Ok(CsvExportStats {
+                    rows_written: counter.rows(),
+                    bytes_written,
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                })
+            })();
+
+            match copy_outcome {
+                Ok(stats) => {
+                    finish_sp(&mut client, true);
+                    return Ok(stats);
+                }
+                Err(e) => {
+                    finish_sp(&mut client, false);
+                    return Err(e);
+                }
+            }
+        }
+
+        // Fallback path for non-ASCII custom delimiters or duplicate column names
+        // with date/timestamp/money columns: bounded server-side cursor.
+        // Use `formatted_sql` whenever available (e.g. non-ASCII delimiter with
+        // unique columns) so server-side `to_char` / `::numeric` still apply.
+        let cursor_sql = formatted_sql.as_deref().unwrap_or(inner);
+        let need_rust_fmt = formatted_sql.is_none();
+        let prev_datestyle: Option<String> = if use_sp {
+            if need_rust_fmt {
+                let msgs = match client.simple_query("SHOW DateStyle") {
+                    Ok(m) => m,
+                    Err(e) => {
+                        finish_sp(&mut client, false);
+                        return Err(anyhow::anyhow!("{}", verbose_pg_error(&e)));
+                    }
+                };
+                msgs.into_iter().find_map(|m| match m {
+                    postgres::SimpleQueryMessage::Row(r) => {
+                        r.try_get(0).ok().flatten().map(|s| s.to_string())
+                    }
+                    _ => None,
+                })
+            } else {
+                None
+            }
+        } else {
+            // Plain `BEGIN` (not READ ONLY) so volatile/writable SELECTs
+            // like `SELECT nextval('s')` still work.
+            if let Err(e) = client.batch_execute("BEGIN") {
+                return Err(anyhow::anyhow!("{}", verbose_pg_error(&e)));
+            }
+            None
+        };
+        let cleanup = |c: &mut postgres::Client, ok: bool| {
+            let _ = c.batch_execute("CLOSE _frog_csv");
+            if use_sp {
+                if ok {
+                    if let Some(ref ds) = prev_datestyle {
+                        let escaped = ds.replace('\'', "''");
+                        let _ = c.batch_execute(&format!("SET LOCAL DateStyle = '{}'", escaped));
+                    }
+                    let _ = c.batch_execute("RELEASE SAVEPOINT _frog_csv_sp");
+                } else {
+                    let _ = c.batch_execute("ROLLBACK TO SAVEPOINT _frog_csv_sp");
+                    let _ = c.batch_execute("RELEASE SAVEPOINT _frog_csv_sp");
+                }
+            } else if ok {
+                let _ = c.batch_execute("COMMIT");
+            } else {
+                let _ = c.batch_execute("ROLLBACK");
+            }
+        };
+
+        if need_rust_fmt {
+            if let Err(e) = client.batch_execute("SET LOCAL DateStyle = 'ISO, YMD'") {
+                cleanup(&mut client, false);
+                return Err(anyhow::anyhow!("{}", verbose_pg_error(&e)));
+            }
+        }
+
+        let decl = format!("DECLARE _frog_csv NO SCROLL CURSOR FOR {}", cursor_sql);
+        if let Err(e) = client.batch_execute(&decl) {
+            cleanup(&mut client, false);
+            return Err(anyhow::anyhow!("{}", verbose_pg_error(&e)));
+        }
+
+        let mut cw = CountingWriter::new(writer);
+        let mut header_written = false;
+        let mut delim_buf = [0u8; 4];
+        let delim_bytes = delimiter.encode_utf8(&mut delim_buf).as_bytes();
+        let mut rows_written = 0u64;
+        let mut last_report = Instant::now();
+
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                cleanup(&mut client, false);
+                anyhow::bail!("Export cancelled");
+            }
+            let msgs = match client.simple_query("FETCH 250 FROM _frog_csv") {
+                Ok(m) => m,
+                Err(e) => {
+                    cleanup(&mut client, false);
+                    return Err(anyhow::anyhow!("{}", verbose_pg_error(&e)));
+                }
+            };
+            let mut batch_rows = 0usize;
+            for msg in msgs {
+                match msg {
+                    postgres::SimpleQueryMessage::RowDescription(desc) if !header_written => {
+                        let cols: Vec<&str> = desc.iter().map(|c| c.name()).collect();
+                        if !cols.is_empty() {
+                            if let Err(e) = write_csv_record(&mut cw, &cols, delimiter) {
+                                cleanup(&mut client, false);
+                                return Err(e.into());
+                            }
+                        }
+                        header_written = true;
+                    }
+                    postgres::SimpleQueryMessage::Row(row) => {
+                        if cancel.load(Ordering::Relaxed) {
+                            cleanup(&mut client, false);
+                            anyhow::bail!("Export cancelled");
+                        }
+                        for i in 0..row.len() {
+                            if i > 0 {
+                                if let Err(e) = cw.write_all(delim_bytes) {
+                                    cleanup(&mut client, false);
+                                    return Err(e.into());
+                                }
+                            }
+                            let formatted = match row.try_get(i) {
+                                Ok(Some(v)) => {
+                                    if need_rust_fmt {
+                                        let kind = col_kinds
+                                            .get(i)
+                                            .copied()
+                                            .unwrap_or(PgCsvColKind::Other);
+                                        format_pg_csv_cell(v, kind)
+                                    } else {
+                                        v.to_string()
+                                    }
+                                }
+                                _ => String::new(),
+                            };
+                            if let Err(e) = write_csv_field(&mut cw, &formatted, delimiter) {
+                                cleanup(&mut client, false);
+                                return Err(e.into());
+                            }
+                        }
+                        if let Err(e) = cw.write_all(b"\n") {
+                            cleanup(&mut client, false);
+                            return Err(e.into());
+                        }
+                        batch_rows += 1;
+                        rows_written = rows_written.saturating_add(1);
+                    }
+                    _ => {}
+                }
+            }
+            if last_report.elapsed().as_millis() >= 100 {
+                on_progress(rows_written, cw.bytes_written);
+                last_report = Instant::now();
+            }
+            if batch_rows == 0 {
+                break;
+            }
+        }
+
+        if cancel.load(Ordering::Relaxed) {
+            cleanup(&mut client, false);
+            anyhow::bail!("Export cancelled");
+        }
+        if let Err(e) = cw.flush() {
+            cleanup(&mut client, false);
+            return Err(e.into());
+        }
+        cleanup(&mut client, true);
+        Ok(CsvExportStats {
+            rows_written,
+            bytes_written: cw.bytes_written,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+        })
     }
 }
 
@@ -2330,5 +2987,49 @@ mod tests {
         assert!(make_tls_connector("require").is_ok());
         assert!(make_tls_connector("verify-ca").is_ok());
         assert!(make_tls_connector("verify-full").is_ok());
+    }
+
+    #[test]
+    fn pg_csv_formatted_sql_formats_dates_timestamps_and_money() {
+        // Plain text/numeric columns pass straight through.
+        let plain = vec![
+            ("id".into(), PgCsvColKind::Number),
+            ("name".into(), PgCsvColKind::Other),
+        ];
+        assert_eq!(
+            pg_csv_formatted_sql("SELECT id, name FROM t", &plain).as_deref(),
+            Some("SELECT id, name FROM t")
+        );
+
+        // Date/timestamp/money columns wrap with isfinite-guarded to_char and ::numeric.
+        let mixed = vec![
+            ("id".into(), PgCsvColKind::Number),
+            ("d".into(), PgCsvColKind::DateOrTimestamp),
+            ("ts".into(), PgCsvColKind::DateOrTimestamp),
+            ("amt".into(), PgCsvColKind::Money),
+            ("note".into(), PgCsvColKind::Other),
+        ];
+        let sql = pg_csv_formatted_sql("SELECT * FROM orders -- trailing", &mixed).unwrap();
+        assert_eq!(
+            sql,
+            "SELECT \"id\", \
+             CASE WHEN isfinite(\"d\") THEN to_char(\"d\", 'YYYY-MM-DD') ELSE \"d\"::text END AS \"d\", \
+             CASE WHEN isfinite(\"ts\") THEN to_char(\"ts\", 'YYYY-MM-DD') ELSE \"ts\"::text END AS \"ts\", \
+             \"amt\"::numeric AS \"amt\", \
+             \"note\" \
+             FROM (SELECT * FROM orders -- trailing\n) AS _frog_csv_fmt"
+        );
+
+        // Duplicate column names with date/timestamp fall back to cursor formatting.
+        let dup = vec![
+            ("dt".into(), PgCsvColKind::DateOrTimestamp),
+            ("dt".into(), PgCsvColKind::DateOrTimestamp),
+        ];
+        assert_eq!(pg_csv_formatted_sql("SELECT a.dt, b.dt FROM a, b", &dup), None);
+
+        // Fallback cell formatting for MONEY must preserve decimal precision.
+        assert_eq!(format_pg_csv_cell("$1,234.56", PgCsvColKind::Money), "1234.56");
+        assert_eq!(format_pg_csv_cell("1.234,56 €", PgCsvColKind::Money), "1234.56");
+        assert_eq!(format_pg_csv_cell("-$1,234.56", PgCsvColKind::Money), "-1234.56");
     }
 }

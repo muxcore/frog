@@ -329,6 +329,27 @@ pub trait DbConnection: Send + Sync {
         refs: &[TableRef],
         current_schema: &str,
     ) -> anyhow::Result<Vec<TableColumns>>;
+
+    /// Count rows and capture a bounded sample for CSV file-size estimation.
+    fn estimate_csv_export(
+        &self,
+        select_sql: &str,
+        count_sql: &str,
+        sample_limit: usize,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_stage: &mut dyn FnMut(crate::db::export::EstimateStage),
+    ) -> anyhow::Result<crate::db::export::CsvEstimate>;
+
+    /// Stream query results directly to `writer` as RFC 4180 CSV using
+    /// bounded constant memory.
+    fn export_csv_streaming(
+        &self,
+        select_sql: &str,
+        delimiter: char,
+        writer: &mut dyn std::io::Write,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_progress: &mut dyn FnMut(u64, u64),
+    ) -> anyhow::Result<crate::db::export::CsvExportStats>;
 }
 
 pub struct OracleConnection {
@@ -342,7 +363,89 @@ pub struct OracleConnection {
     pub autocommit: bool,
 }
 
-#[derive(Debug, Clone)]
+/// Bounded RAM budget for keeping full untruncated cell values alongside
+/// display-truncated `QueryRow` rows (used only if an in-memory CSV export
+/// runs for a non-re-runnable query like `RETURNING` or `EXPLAIN`).
+pub const MAX_UNTRUNCATED_CELLS_BYTES: usize = 4 * 1024 * 1024;
+
+/// Raw metadata preserved alongside UI-formatted `QueryRow.rows` so in-memory
+/// CSV exports write true empty fields for SQL NULLs, restore full untruncated
+/// values within budget, and warn transparently if any cell remained
+/// display-truncated or errored.
+#[derive(Debug, Clone, Default)]
+pub struct QueryRowRawMeta {
+    pub null_cells: Vec<(usize, usize)>,
+    pub untruncated_cells: Vec<(usize, usize, String)>,
+    pub untruncated_bytes: usize,
+    pub has_truncated_cells: bool,
+    pub has_error_cells: bool,
+}
+
+impl QueryRowRawMeta {
+    pub fn record_null(&mut self, row: usize, col: usize) {
+        self.null_cells.push((row, col));
+    }
+
+    pub fn record_truncated(&mut self, row: usize, col: usize, full: String) {
+        if self.untruncated_bytes.saturating_add(full.len()) <= MAX_UNTRUNCATED_CELLS_BYTES {
+            self.untruncated_bytes = self.untruncated_bytes.saturating_add(full.len());
+            self.untruncated_cells.push((row, col, full));
+        } else {
+            self.has_truncated_cells = true;
+        }
+    }
+
+    pub fn record_error(&mut self) {
+        self.has_error_cells = true;
+    }
+
+    /// Append another page's metadata, shifting row indices by `base_row`.
+    pub fn extend_offset(&mut self, other: QueryRowRawMeta, base_row: usize) {
+        self.null_cells
+            .extend(other.null_cells.into_iter().map(|(r, c)| (r + base_row, c)));
+        for (r, c, full) in other.untruncated_cells {
+            self.record_truncated(r + base_row, c, full);
+        }
+        self.has_truncated_cells |= other.has_truncated_cells;
+        self.has_error_cells |= other.has_error_cells;
+    }
+
+    /// Reconstruct raw CSV rows from UI display rows, turning tracked SQL
+    /// NULLs into `""` and restoring full untruncated cell values. Returns an
+    /// optional user-facing warning when any cells exceeded the in-memory cap
+    /// or failed to decode.
+    pub fn reconstruct_csv_rows(
+        &self,
+        display_rows: &[Vec<String>],
+    ) -> (Vec<Vec<String>>, Option<String>) {
+        let mut rows = display_rows.to_vec();
+        for &(r, c) in &self.null_cells {
+            if let Some(cell) = rows.get_mut(r).and_then(|row| row.get_mut(c)) {
+                cell.clear();
+            }
+        }
+        for (r, c, full) in &self.untruncated_cells {
+            if let Some(cell) = rows.get_mut(*r).and_then(|row| row.get_mut(*c)) {
+                *cell = full.clone();
+            }
+        }
+        let warning = match (self.has_truncated_cells, self.has_error_cells) {
+            (true, true) => Some(
+                "In-memory export: some cells exceeded the 4 MB buffer (display-truncated) and some failed to decode".into(),
+            ),
+            (true, false) => Some(
+                "In-memory export: some large cells exceeded the 4 MB buffer and remain display-truncated".into(),
+            ),
+            (false, true) => Some(
+                "In-memory export: some cells could not be decoded and appear as (ERR)".into(),
+            ),
+            (false, false) => None,
+        };
+        (rows, warning)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct QueryRow {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<String>>,
@@ -359,6 +462,8 @@ pub struct QueryRow {
     pub byte_count: usize,
     /// Total rows actually fetched from the database (before truncation / paging display).
     pub total_fetched: usize,
+    /// Raw cell metadata (SQL NULL coordinates, bounded untruncated values, decode errors).
+    pub raw_meta: QueryRowRawMeta,
 }
 
 impl QueryRow {
@@ -380,6 +485,7 @@ impl QueryRow {
             page_size,
             byte_count: 0,
             total_fetched: 0,
+            raw_meta: QueryRowRawMeta::default(),
         }
     }
 
@@ -389,19 +495,19 @@ impl QueryRow {
         page_offset: usize,
         page_size: usize,
     ) -> Self {
-        let (columns, rows, truncated, total_fetched, byte_count) = data;
         Self {
-            columns,
-            rows,
-            truncated,
+            columns: data.columns,
+            rows: data.rows,
+            truncated: data.truncated,
             elapsed_ms,
             is_error: false,
             error_msg: None,
             rows_affected: None,
             page_offset,
             page_size,
-            byte_count,
-            total_fetched,
+            byte_count: data.byte_count,
+            total_fetched: data.total_fetched,
+            raw_meta: data.raw_meta,
         }
     }
 
@@ -418,12 +524,19 @@ impl QueryRow {
             page_size,
             byte_count: 0,
             total_fetched: 0,
+            raw_meta: QueryRowRawMeta::default(),
         }
     }
 }
 
-/// (columns, rows, truncated, total_fetched, byte_count)
-pub(crate) type QueryData = (Vec<String>, Vec<Vec<String>>, bool, usize, usize);
+pub(crate) struct QueryData {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+    pub truncated: bool,
+    pub total_fetched: usize,
+    pub byte_count: usize,
+    pub raw_meta: QueryRowRawMeta,
+}
 
 /// Assemble `CREATE TABLE <qualified> (...)` from column metadata. `quote`
 /// wraps identifiers (identity on Oracle, double quotes on Postgres).
@@ -782,7 +895,14 @@ impl OracleConnection {
         let col_info = rows.column_info();
         let all_names: Vec<String> = col_info.iter().map(|c| c.name().to_string()).collect();
         if all_names.is_empty() {
-            return Ok((vec!["Result".into()], vec![], false, 0, 0));
+            return Ok(QueryData {
+                columns: vec!["Result".into()],
+                rows: vec![],
+                truncated: false,
+                total_fetched: 0,
+                byte_count: 0,
+                raw_meta: QueryRowRawMeta::default(),
+            });
         }
 
         let skip_idx = skip_column.and_then(|n| all_names.iter().position(|c| c == n));
@@ -794,9 +914,11 @@ impl OracleConnection {
             .collect();
 
         let mut result_rows: Vec<Vec<String>> = Vec::new();
+        let mut raw_meta = QueryRowRawMeta::default();
         let mut truncated = false;
         let mut byte_count = 0usize;
         let mut fetch_error = None;
+        let cap = max_value_bytes();
 
         for row_result in rows {
             if result_rows.len() > max_rows {
@@ -805,7 +927,10 @@ impl OracleConnection {
             }
             match row_result {
                 Ok(row) => {
-                    let mut row_vals = Vec::new();
+                    let row_idx = result_rows.len();
+                    let keep_meta = row_idx < max_rows;
+                    let mut row_vals = Vec::with_capacity(col_names.len());
+                    let mut out_col = 0usize;
                     for i in 0..all_names.len() {
                         if Some(i) == skip_idx {
                             continue;
@@ -813,13 +938,32 @@ impl OracleConnection {
                         let val: Result<Option<String>, _> = row.get(i);
                         match val {
                             Ok(Some(s)) => {
-                                let s = truncate_display_value(s);
-                                byte_count += s.len();
-                                row_vals.push(s)
+                                let disp = if s.len() > cap {
+                                    let d = truncate_display_value(s.clone());
+                                    if keep_meta {
+                                        raw_meta.record_truncated(row_idx, out_col, s);
+                                    }
+                                    d
+                                } else {
+                                    s
+                                };
+                                byte_count += disp.len();
+                                row_vals.push(disp);
                             }
-                            Ok(None) => row_vals.push(this.null_display.clone()),
-                            Err(_) => row_vals.push("(ERR)".into()),
+                            Ok(None) => {
+                                if keep_meta {
+                                    raw_meta.record_null(row_idx, out_col);
+                                }
+                                row_vals.push(this.null_display.clone());
+                            }
+                            Err(_) => {
+                                if keep_meta {
+                                    raw_meta.record_error();
+                                }
+                                row_vals.push("(ERR)".into());
+                            }
                         }
+                        out_col += 1;
                     }
                     result_rows.push(row_vals);
                 }
@@ -848,7 +992,14 @@ impl OracleConnection {
         }
 
         let total_fetched = result_rows.len();
-        Ok((col_names, result_rows, truncated, total_fetched, byte_count))
+        Ok(QueryData {
+            columns: col_names,
+            rows: result_rows,
+            truncated,
+            total_fetched,
+            byte_count,
+            raw_meta,
+        })
     }
 
     pub fn cancel_query(&self) -> anyhow::Result<()> {
@@ -2404,7 +2555,7 @@ impl OracleConnection {
         // 1. Try DBMS_XPLAN.DISPLAY_CURSOR with the session's exact child cursor.
         let primary_sql = oracle_display_cursor_sql(id, info.sql_child_number);
         let cursor_err = match Self::do_query(self, &primary_sql, max_rows, None) {
-            Ok(data) => match display_cursor_soft_error(&data.1) {
+            Ok(data) => match display_cursor_soft_error(&data.rows) {
                 None => return QueryRow::from_query(data, elapsed(), 0, max_rows),
                 Some(msg) => Some(msg),
             },
@@ -2420,13 +2571,10 @@ impl OracleConnection {
                 .unwrap_or(false)
         {
             let any_child_sql = oracle_display_cursor_sql(id, None);
-            match Self::do_query(self, &any_child_sql, max_rows, None) {
-                Ok(data) => {
-                    if display_cursor_soft_error(&data.1).is_none() {
-                        return QueryRow::from_query(data, elapsed(), 0, max_rows);
-                    }
+            if let Ok(data) = Self::do_query(self, &any_child_sql, max_rows, None) {
+                if display_cursor_soft_error(&data.rows).is_none() {
+                    return QueryRow::from_query(data, elapsed(), 0, max_rows);
                 }
-                Err(_) => {}
             }
         }
 
@@ -2446,7 +2594,14 @@ impl OracleConnection {
                     ];
                     let bytes: usize = rows.iter().map(|r| r[0].len()).sum();
                     return QueryRow::from_query(
-                        (vec!["PLAN_TABLE_OUTPUT".into()], rows, false, 2, bytes),
+                        QueryData {
+                            columns: vec!["PLAN_TABLE_OUTPUT".into()],
+                            rows,
+                            truncated: false,
+                            total_fetched: 2,
+                            byte_count: bytes,
+                            raw_meta: QueryRowRawMeta::default(),
+                        },
                         elapsed(),
                         0,
                         max_rows,
@@ -3195,8 +3350,282 @@ impl DbConnection for OracleConnection {
     ) -> anyhow::Result<Vec<TableColumns>> {
         OracleConnection::table_columns_batch(self, refs, current_schema)
     }
+    fn estimate_csv_export(
+        &self,
+        select_sql: &str,
+        count_sql: &str,
+        sample_limit: usize,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_stage: &mut dyn FnMut(crate::db::export::EstimateStage),
+    ) -> anyhow::Result<crate::db::export::CsvEstimate> {
+        OracleConnection::estimate_csv_export(
+            self,
+            select_sql,
+            count_sql,
+            sample_limit,
+            cancel,
+            on_stage,
+        )
+    }
+    fn export_csv_streaming(
+        &self,
+        select_sql: &str,
+        delimiter: char,
+        writer: &mut dyn std::io::Write,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_progress: &mut dyn FnMut(u64, u64),
+    ) -> anyhow::Result<crate::db::export::CsvExportStats> {
+        OracleConnection::export_csv_streaming(
+            self,
+            select_sql,
+            delimiter,
+            writer,
+            cancel,
+            on_progress,
+        )
+    }
     fn db_type(&self) -> DbType {
         DbType::Oracle
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OracleCsvColKind {
+    DateOrTimestamp,
+    Number,
+    Other,
+}
+
+fn classify_oracle_csv_col(ty: &oracle::sql_type::OracleType) -> OracleCsvColKind {
+    use oracle::sql_type::OracleType;
+    match ty {
+        OracleType::Date
+        | OracleType::Timestamp(_)
+        | OracleType::TimestampTZ(_)
+        | OracleType::TimestampLTZ(_) => OracleCsvColKind::DateOrTimestamp,
+        OracleType::Number(_, _)
+        | OracleType::Float(_)
+        | OracleType::BinaryFloat
+        | OracleType::BinaryDouble
+        | OracleType::Int64
+        | OracleType::UInt64 => OracleCsvColKind::Number,
+        _ => OracleCsvColKind::Other,
+    }
+}
+
+/// Convert one Oracle result cell to a CSV string without UI truncation or
+/// `(NULL)` substitution, formatting numbers with `.` and dates/timestamps
+/// as `YYYY-MM-DD`.
+fn oracle_cell_to_csv_string(row: &oracle::Row, idx: usize, kind: OracleCsvColKind) -> String {
+    match kind {
+        OracleCsvColKind::DateOrTimestamp => {
+            match row.get::<usize, Option<oracle::sql_type::Timestamp>>(idx) {
+                Ok(Some(ts)) => {
+                    crate::db::export::format_ymd(ts.year(), ts.month(), ts.day())
+                }
+                Ok(None) => String::new(),
+                Err(_) => match row.get::<usize, Option<String>>(idx) {
+                    Ok(Some(s)) => crate::db::export::extract_iso_ymd(&s).to_string(),
+                    _ => String::new(),
+                },
+            }
+        }
+        OracleCsvColKind::Number => match row.get::<usize, Option<String>>(idx) {
+            Ok(Some(s)) => crate::db::export::normalize_csv_number(&s),
+            Ok(None) | Err(_) => String::new(),
+        },
+        OracleCsvColKind::Other => match row.get::<usize, Option<String>>(idx) {
+            Ok(Some(s)) => s,
+            Ok(None) => String::new(),
+            Err(_) => match row.get::<usize, Option<Vec<u8>>>(idx) {
+                Ok(Some(bytes)) => {
+                    let mut out = String::with_capacity(2 + bytes.len() * 2);
+                    out.push_str("0x");
+                    for b in bytes {
+                        use std::fmt::Write;
+                        let _ = write!(out, "{:02x}", b);
+                    }
+                    out
+                }
+                _ => String::new(),
+            },
+        },
+    }
+}
+
+impl OracleConnection {
+    pub fn estimate_csv_export(
+        &self,
+        select_sql: &str,
+        count_sql: &str,
+        sample_limit: usize,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_stage: &mut dyn FnMut(crate::db::export::EstimateStage),
+    ) -> anyhow::Result<crate::db::export::CsvEstimate> {
+        use std::sync::atomic::Ordering;
+        use std::time::Instant;
+
+        let start = Instant::now();
+        let (columns, sample_rows, has_more) = {
+            let batch = (sample_limit.saturating_add(1)).clamp(1, 500) as u32;
+            let mut stmt = self
+                .conn
+                .statement(select_sql)
+                .prefetch_rows(batch)
+                .fetch_array_size(batch)
+                .build()
+                .map_err(|e| anyhow::anyhow!("{}", clean_error(&e)))?;
+            let rows = stmt
+                .query(&[])
+                .map_err(|e| anyhow::anyhow!("{}", clean_error(&e)))?;
+            let col_info = rows.column_info();
+            let columns: Vec<String> = col_info.iter().map(|c| c.name().to_string()).collect();
+            let col_kinds: Vec<OracleCsvColKind> = col_info
+                .iter()
+                .map(|c| classify_oracle_csv_col(c.oracle_type()))
+                .collect();
+            let mut sample_rows: Vec<Vec<String>> = Vec::new();
+            let mut sample_bytes = 0usize;
+            let mut has_more = false;
+            for row_res in rows {
+                if cancel.load(Ordering::Relaxed) {
+                    anyhow::bail!("Export cancelled");
+                }
+                let row = row_res.map_err(|e| anyhow::anyhow!("{}", clean_error(&e)))?;
+                if sample_rows.len() >= sample_limit
+                    || sample_bytes >= crate::db::export::MAX_SAMPLE_BYTES
+                {
+                    has_more = true;
+                    break;
+                }
+                let mut vals = Vec::with_capacity(columns.len());
+                for (i, &kind) in col_kinds.iter().enumerate() {
+                    let s = oracle_cell_to_csv_string(&row, i, kind);
+                    sample_bytes = sample_bytes.saturating_add(s.len());
+                    vals.push(s);
+                }
+                sample_rows.push(vals);
+            }
+            (columns, sample_rows, has_more)
+        };
+
+        if !has_more {
+            return Ok(crate::db::export::CsvEstimate {
+                row_count: sample_rows.len() as u64,
+                columns,
+                sample_rows,
+                exact_size: true,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+            });
+        }
+
+        if cancel.load(Ordering::Relaxed) {
+            anyhow::bail!("Export cancelled");
+        }
+        let avg_row_bytes = if sample_rows.is_empty() {
+            0
+        } else {
+            let total: usize = sample_rows
+                .iter()
+                .map(|r| crate::db::export::csv_record_bytes(r, ','))
+                .sum();
+            total / sample_rows.len()
+        };
+        on_stage(crate::db::export::EstimateStage::CountingRows {
+            sampled_rows: sample_rows.len(),
+            avg_row_bytes,
+        });
+        let count_row = self
+            .conn
+            .query_row(count_sql, &[])
+            .map_err(|e| anyhow::anyhow!("{}", clean_error(&e)))?;
+        let count_str: String = count_row
+            .get::<usize, Option<String>>(0)
+            .map_err(|e| anyhow::anyhow!("{}", clean_error(&e)))?
+            .unwrap_or_else(|| "0".into());
+        let row_count: u64 = count_str
+            .trim()
+            .parse::<u64>()
+            .map_err(|e| anyhow::anyhow!("Invalid row count '{}': {}", count_str, e))?;
+
+        Ok(crate::db::export::CsvEstimate {
+            row_count,
+            columns,
+            sample_rows,
+            exact_size: false,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+        })
+    }
+
+    pub fn export_csv_streaming(
+        &self,
+        select_sql: &str,
+        delimiter: char,
+        writer: &mut dyn std::io::Write,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_progress: &mut dyn FnMut(u64, u64),
+    ) -> anyhow::Result<crate::db::export::CsvExportStats> {
+        use crate::db::export::{write_csv_field, write_csv_record, CountingWriter, CsvExportStats};
+        use std::io::Write;
+        use std::sync::atomic::Ordering;
+        use std::time::Instant;
+
+        let start = Instant::now();
+        let mut stmt = self
+            .conn
+            .statement(select_sql)
+            .prefetch_rows(1000)
+            .fetch_array_size(1000)
+            .build()
+            .map_err(|e| anyhow::anyhow!("{}", clean_error(&e)))?;
+        let rows = stmt
+            .query(&[])
+            .map_err(|e| anyhow::anyhow!("{}", clean_error(&e)))?;
+        let col_info = rows.column_info();
+        let columns: Vec<String> = col_info.iter().map(|c| c.name().to_string()).collect();
+        let col_kinds: Vec<OracleCsvColKind> = col_info
+            .iter()
+            .map(|c| classify_oracle_csv_col(c.oracle_type()))
+            .collect();
+
+        let mut cw = CountingWriter::new(writer);
+        if !columns.is_empty() {
+            write_csv_record(&mut cw, &columns, delimiter)?;
+        }
+
+        let mut delim_buf = [0u8; 4];
+        let delim_bytes = delimiter.encode_utf8(&mut delim_buf).as_bytes();
+        let mut rows_written = 0u64;
+        let mut last_report = Instant::now();
+
+        for row_res in rows {
+            if cancel.load(Ordering::Relaxed) {
+                anyhow::bail!("Export cancelled");
+            }
+            let row = row_res.map_err(|e| anyhow::anyhow!("{}", clean_error(&e)))?;
+            for (i, &kind) in col_kinds.iter().enumerate() {
+                if i > 0 {
+                    cw.write_all(delim_bytes)?;
+                }
+                let val = oracle_cell_to_csv_string(&row, i, kind);
+                write_csv_field(&mut cw, &val, delimiter)?;
+            }
+            cw.write_all(b"\n")?;
+            rows_written = rows_written.saturating_add(1);
+            if rows_written.is_multiple_of(1000) || last_report.elapsed().as_millis() >= 100 {
+                on_progress(rows_written, cw.bytes_written);
+                last_report = Instant::now();
+            }
+        }
+        if cancel.load(Ordering::Relaxed) {
+            anyhow::bail!("Export cancelled");
+        }
+        cw.flush()?;
+        Ok(CsvExportStats {
+            rows_written,
+            bytes_written: cw.bytes_written,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+        })
     }
 }
 
@@ -3386,5 +3815,62 @@ mod tests {
         assert!(sel.contains("-- active\n) a"));
         let (cte, _) = oracle_paged_sql("WITH t AS (SELECT 1 FROM dual) SELECT * FROM t -- note", 0, 10);
         assert!(cte.contains("-- note\nOFFSET 0 ROWS FETCH NEXT 11 ROWS ONLY"));
+    }
+
+    #[test]
+    fn classify_oracle_csv_col_maps_types() {
+        use oracle::sql_type::OracleType;
+        assert_eq!(
+            classify_oracle_csv_col(&OracleType::Date),
+            OracleCsvColKind::DateOrTimestamp
+        );
+        assert_eq!(
+            classify_oracle_csv_col(&OracleType::Timestamp(6)),
+            OracleCsvColKind::DateOrTimestamp
+        );
+        assert_eq!(
+            classify_oracle_csv_col(&OracleType::TimestampTZ(6)),
+            OracleCsvColKind::DateOrTimestamp
+        );
+        assert_eq!(
+            classify_oracle_csv_col(&OracleType::TimestampLTZ(6)),
+            OracleCsvColKind::DateOrTimestamp
+        );
+        assert_eq!(
+            classify_oracle_csv_col(&OracleType::Number(10, 2)),
+            OracleCsvColKind::Number
+        );
+        assert_eq!(
+            classify_oracle_csv_col(&OracleType::Float(126)),
+            OracleCsvColKind::Number
+        );
+        assert_eq!(
+            classify_oracle_csv_col(&OracleType::BinaryFloat),
+            OracleCsvColKind::Number
+        );
+        assert_eq!(
+            classify_oracle_csv_col(&OracleType::BinaryDouble),
+            OracleCsvColKind::Number
+        );
+        assert_eq!(
+            classify_oracle_csv_col(&OracleType::Int64),
+            OracleCsvColKind::Number
+        );
+        assert_eq!(
+            classify_oracle_csv_col(&OracleType::UInt64),
+            OracleCsvColKind::Number
+        );
+        assert_eq!(
+            classify_oracle_csv_col(&OracleType::Varchar2(50)),
+            OracleCsvColKind::Other
+        );
+        assert_eq!(
+            classify_oracle_csv_col(&OracleType::CLOB),
+            OracleCsvColKind::Other
+        );
+        assert_eq!(
+            classify_oracle_csv_col(&OracleType::BLOB),
+            OracleCsvColKind::Other
+        );
     }
 }

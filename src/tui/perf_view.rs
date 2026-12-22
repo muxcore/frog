@@ -1595,6 +1595,7 @@ mod tests {
                     page_size: 200,
                     byte_count: 20,
                     total_fetched: 1,
+                    raw_meta: Default::default(),
                 },
             );
         }

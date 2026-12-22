@@ -1,6 +1,7 @@
 pub mod completion;
 pub mod connection;
 pub mod ddl;
+pub mod export;
 pub mod metadata;
 pub mod perf;
 pub mod postgres;

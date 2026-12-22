@@ -78,16 +78,33 @@ impl Drop for TerminalGuard {
     }
 }
 
-/// Raise SIGTSTP to suspend to the shell. Stubbed out under `cfg(test)`
-/// so unit tests exercising the Ctrl+Z binding never stop the test runner,
-/// and on non-Unix targets (Windows has no SIGTSTP) so the crate still
-/// builds there.
+/// Send SIGTSTP to the foreground process group to suspend to the shell.
+/// Stubbed out under `cfg(test)` so unit tests exercising the Ctrl+Z binding
+/// never stop the test runner, and on non-Unix targets (Windows has no
+/// SIGTSTP) so the crate still builds there.
 #[cfg(all(not(test), unix))]
 fn raise_sigtstp() {
-    // SAFETY: `raise(SIGTSTP)` is async-signal-safe; the process stops here
-    // until `fg`/`bg` continues it.
+    // SAFETY: standard POSIX signal calls. Sending SIGTSTP to the whole
+    // process group (`kill(0, SIGTSTP)`) matches what the TTY driver does on
+    // real Ctrl+Z: when frog is launched via `cargo run` or a wrapper script,
+    // `raise(SIGTSTP)` would stop only frog while leaving the parent stuck in
+    // `waitpid` forever. Also unblock SIGTSTP and restore SIG_DFL if a C
+    // library installed a custom handler (while respecting explicit SIG_IGN).
     unsafe {
-        libc::raise(libc::SIGTSTP);
+        let mut old: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(libc::SIGTSTP, std::ptr::null(), &mut old) == 0
+            && old.sa_sigaction != libc::SIG_IGN
+            && old.sa_sigaction != libc::SIG_DFL
+        {
+            libc::signal(libc::SIGTSTP, libc::SIG_DFL);
+        }
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTSTP);
+        libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+        if libc::kill(0, libc::SIGTSTP) != 0 {
+            libc::raise(libc::SIGTSTP);
+        }
     }
 }
 
@@ -622,6 +639,8 @@ pub struct App {
     /// Last rendered `session_list_age_secs()` in F2 `SessionView` so the
     /// `{}s ago` title updates once per second without 20 Hz redraws.
     last_f2_age_secs: Option<u64>,
+    /// Last redraw tick for the animated CSV export spinner/elapsed timer.
+    last_export_tick: Option<Instant>,
     /// Last rendered fullscreen view. When it changes, the content area is
     /// cleared first so a shorter view can't leave ghost characters from
     /// the previous frame behind.
@@ -825,6 +844,7 @@ impl App {
             needs_clear: false,
             dirty: true,
             last_f2_age_secs: None,
+            last_export_tick: None,
             last_view_key: None,
         })
     }
@@ -895,6 +915,7 @@ impl App {
         }
 
         let res = self.run_loop(&mut terminal);
+        self.session_manager.shutdown_exports();
         let _ = terminal.show_cursor();
         // `_guard` restores raw mode, alternate screen, mouse, paste, and keyboard flags on drop.
         res
@@ -911,6 +932,7 @@ impl App {
             self.session_manager.poll_perf();
             self.session_manager.poll_f2();
             self.session_manager.poll_cat();
+            self.session_manager.poll_export();
             self.session_manager.poll_conn_result();
             self.session_manager.poll_metadata();
             self.session_manager.check_connections();
@@ -932,6 +954,23 @@ impl App {
                 if self.session_manager.active_session().mode == SessionMode::SessionView {
                     self.dirty = true;
                 }
+            }
+            if self
+                .session_manager
+                .active_session()
+                .csv_export
+                .as_ref()
+                .is_some_and(|e| e.is_busy())
+            {
+                if self
+                    .last_export_tick
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(200))
+                {
+                    self.last_export_tick = Some(Instant::now());
+                    self.dirty = true;
+                }
+            } else {
+                self.last_export_tick = None;
             }
             if self.needs_clear {
                 self.dirty = true;
@@ -1068,6 +1107,15 @@ impl App {
         if self.file_prompt.is_some() {
             return true;
         }
+        if self
+            .session_manager
+            .active_session()
+            .csv_export
+            .as_ref()
+            .is_some_and(|e| e.is_path_input_focused())
+        {
+            return true;
+        }
         if self.command_mode {
             return self.command_confirm.is_none();
         }
@@ -1101,6 +1149,12 @@ impl App {
                     .map(|c| if c == '\n' { ' ' } else { c })
                     .filter(|c| !c.is_control()),
             );
+            return;
+        }
+        if let Some(ref mut exp) = self.session_manager.active_session_mut().csv_export {
+            if exp.is_path_input_focused() {
+                exp.insert_path_str(&normalized);
+            }
             return;
         }
 
@@ -2603,6 +2657,9 @@ impl App {
     }
 
     fn handle_mouse(&mut self, mouse: MouseEvent) {
+        if self.session_manager.active_session().csv_export.is_some() {
+            return;
+        }
         if self.show_startup_help {
             let max = self.help_max_scroll();
             match mouse.kind {
@@ -3103,6 +3160,7 @@ impl App {
                             page_size: h,
                             byte_count: 0,
                             total_fetched: h,
+                            raw_meta: Default::default(),
                         };
                         format_ascii_table(&tmp, 0..w, 0, h)
                     }
@@ -3231,6 +3289,11 @@ impl App {
 
         if self.command_mode {
             self.handle_command_key(key);
+            return;
+        }
+
+        if self.session_manager.active_session().csv_export.is_some() {
+            self.handle_csv_export_key(key);
             return;
         }
 
@@ -3646,6 +3709,23 @@ impl App {
                 self.active_window = ActiveWindow::Editor;
             } else {
                 self.session_manager.enter_db_explorer();
+            }
+            return;
+        }
+
+        // Export table/results to CSV when focused on the Results pane.
+        // Intercepted before the printable-char-jumps-to-editor block below.
+        if mode == SessionMode::Query
+            && self.active_window == ActiveWindow::Results
+            && key.modifiers.is_empty()
+            && key.code == KeyCode::Char('e')
+        {
+            if let Some(source) = self.session_manager.results_export_target() {
+                self.session_manager.start_csv_export_estimate(source);
+            } else {
+                self.session_manager
+                    .active_session_mut()
+                    .set_status("No table results to export");
             }
             return;
         }
@@ -4069,6 +4149,7 @@ impl App {
             }
         }
         self.pending_quit = None;
+        self.session_manager.shutdown_exports();
         self.should_quit = true;
     }
 
@@ -5370,6 +5451,16 @@ impl App {
                 self.perf_maximized = false;
                 self.session_manager.enter_performance();
             }
+            // Export highlighted table/view/mview to CSV (estimates size first).
+            KeyCode::Char('e') if key.modifiers.is_empty() => {
+                if let Some(source) = self.session_manager.explorer_export_target() {
+                    self.session_manager.start_csv_export_estimate(source);
+                } else {
+                    self.session_manager
+                        .active_session_mut()
+                        .set_status("Select a table/view/mview to export to CSV");
+                }
+            }
             // Copy SELECT * FROM <object> into the editor and go back.
             KeyCode::Char('s') | KeyCode::Char('S') => {
                 if let Some(sql) = self.session_manager.explorer_sql_for_cursor() {
@@ -5385,6 +5476,118 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Handle keyboard input while the centered CSV export popup is open.
+    fn handle_csv_export_key(&mut self, key: event::KeyEvent) {
+        use crate::db::export::{is_valid_csv_delimiter, CsvExportFocus, CsvExportPhase};
+
+        let phase_tag = match self
+            .session_manager
+            .active_session()
+            .csv_export
+            .as_ref()
+            .map(|e| &e.phase)
+        {
+            Some(CsvExportPhase::Estimating { .. })
+            | Some(CsvExportPhase::Exporting { .. }) => 0,
+            Some(CsvExportPhase::Configure { .. }) => 1,
+            Some(CsvExportPhase::Done { .. }) | Some(CsvExportPhase::Error { .. }) => 2,
+            None => return,
+        };
+
+        match phase_tag {
+            0 => {
+                if key.code == KeyCode::Esc
+                    || (key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('c'))
+                {
+                    self.session_manager.cancel_csv_export();
+                }
+            }
+            1 => {
+                if key.code == KeyCode::Esc {
+                    self.session_manager.close_csv_export();
+                    return;
+                }
+                if key.code == KeyCode::Enter {
+                    let on_delimiter = self
+                        .session_manager
+                        .active_session()
+                        .csv_export
+                        .as_ref()
+                        .is_some_and(|st| st.focus == CsvExportFocus::Delimiter);
+                    if on_delimiter {
+                        if let Some(ref mut st) =
+                            self.session_manager.active_session_mut().csv_export
+                        {
+                            st.focus = CsvExportFocus::OutputPath;
+                            st.cursor_end();
+                        }
+                    } else {
+                        self.session_manager.begin_csv_export_write();
+                    }
+                    return;
+                }
+                if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+                    if let Some(ref mut st) = self.session_manager.active_session_mut().csv_export {
+                        st.focus = match st.focus {
+                            CsvExportFocus::Delimiter => CsvExportFocus::OutputPath,
+                            CsvExportFocus::OutputPath => CsvExportFocus::Delimiter,
+                        };
+                    }
+                    return;
+                }
+                let Some(ref mut st) = self.session_manager.active_session_mut().csv_export else {
+                    return;
+                };
+                match st.focus {
+                    CsvExportFocus::Delimiter => match (key.modifiers, key.code) {
+                        (_, KeyCode::Up) | (KeyModifiers::NONE, KeyCode::Char('k')) => {
+                            st.delimiter_idx = st.delimiter_idx.saturating_sub(1);
+                        }
+                        (_, KeyCode::Down) | (KeyModifiers::NONE, KeyCode::Char('j')) => {
+                            st.delimiter_idx = (st.delimiter_idx + 1).min(4);
+                        }
+                        (KeyModifiers::NONE, KeyCode::Char(d @ '1'..='5')) => {
+                            st.delimiter_idx = (d as u8 - b'1') as usize;
+                        }
+                        (m, KeyCode::Char(c))
+                            if st.delimiter_idx == 4
+                                && (m.is_empty() || m == KeyModifiers::SHIFT)
+                                && is_valid_csv_delimiter(c) =>
+                        {
+                            st.custom_delimiter = c;
+                        }
+                        _ => {}
+                    },
+                    CsvExportFocus::OutputPath => match (key.modifiers, key.code) {
+                        (_, KeyCode::Left) => st.cursor_left(),
+                        (_, KeyCode::Right) => st.cursor_right(),
+                        (_, KeyCode::Home) => st.cursor_home(),
+                        (_, KeyCode::End) => st.cursor_end(),
+                        (_, KeyCode::Backspace) => st.backspace_path(),
+                        (_, KeyCode::Delete) => st.delete_path_char(),
+                        (KeyModifiers::CONTROL, KeyCode::Char('u')) => st.clear_path(),
+                        (KeyModifiers::CONTROL, KeyCode::Char('a')) => st.cursor_home(),
+                        (KeyModifiers::CONTROL, KeyCode::Char('e')) => st.cursor_end(),
+                        (m, KeyCode::Char(c))
+                            if (m.is_empty() || m == KeyModifiers::SHIFT) && !c.is_control() =>
+                        {
+                            st.insert_path_char(c);
+                        }
+                        _ => {}
+                    },
+                }
+            }
+            _ => {
+                if matches!(
+                    key.code,
+                    KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q')
+                ) {
+                    self.session_manager.close_csv_export();
+                }
+            }
         }
     }
 
@@ -6741,6 +6944,7 @@ impl App {
                 // Place the real (blinking) terminal cursor inside the editor
                 if self.active_window == ActiveWindow::Editor
                     && session.dired.is_none()
+                    && session.csv_export.is_none()
                     && (self.maximized_box.is_none()
                         || self.maximized_box == Some(MaximizedBox::Editor))
                 {
@@ -6779,6 +6983,9 @@ impl App {
         }
 
         let session = self.session_manager.active_session();
+        if session.csv_export.is_some() {
+            render_csv_export_popup(session, f, chunks[1]);
+        }
         if self.search.is_some() {
             let (query, forward, current, total, failing, wrapped, target) = match self
                 .search
@@ -7237,6 +7444,7 @@ mod tests {
             page_size: 100,
             byte_count: 0,
             total_fetched: rows,
+            raw_meta: Default::default(),
         }
     }
 
@@ -7846,6 +8054,7 @@ mod tests {
             page_size: 100,
             byte_count: 12,
             total_fetched: 3,
+            raw_meta: Default::default(),
         }
     }
 
@@ -8722,5 +8931,387 @@ editor:
             app.session_manager.active_session().editor.text(),
             "SELECT  FROM dual;"
         );
+    }
+
+    #[test]
+    fn csv_export_from_results_end_to_end() {
+        use crate::db::export::{CsvExportFocus, CsvExportPhase};
+        let mut app = test_app();
+        app.show_startup_help = false;
+        app.active_window = ActiveWindow::Results;
+        {
+            let s = app.session_manager.active_session_mut();
+            s.last_sql = Some("SELECT id, name FROM users".into());
+            s.results.push(QueryRow {
+                columns: vec!["id".into(), "name".into()],
+                rows: vec![
+                    vec!["1".into(), "Alice, Jr.".into()],
+                    vec!["2".into(), "Bob".into()],
+                ],
+                truncated: false,
+                elapsed_ms: 3,
+                is_error: false,
+                error_msg: None,
+                rows_affected: None,
+                page_offset: 0,
+                page_size: 100,
+                byte_count: 17,
+                total_fetched: 2,
+                raw_meta: Default::default(),
+            });
+        }
+
+        // Pressing 'e' while focused on Results opens the centered popup in Configure
+        // (in-memory results are estimated immediately).
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Char('e')));
+        assert_eq!(app.active_window, ActiveWindow::Results);
+        let (est_comma, est_semi) = {
+            let exp = app
+                .session_manager
+                .active_session()
+                .csv_export
+                .as_ref()
+                .expect("csv export popup should open");
+            assert_eq!(exp.output_path, "users.csv");
+            match &exp.phase {
+                CsvExportPhase::Configure { estimate } => {
+                    assert_eq!(estimate.row_count, 2);
+                    assert!(estimate.exact_size);
+                    (estimate.estimated_bytes(','), estimate.estimated_bytes(';'))
+                }
+                other => panic!("expected Configure phase, got {:?}", other),
+            }
+        };
+        assert!(est_comma > est_semi, "comma quoting should enlarge estimate");
+
+        // Switch delimiter to Semicolon using '2'.
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Char('2')));
+        assert_eq!(
+            app.session_manager
+                .active_session()
+                .csv_export
+                .as_ref()
+                .unwrap()
+                .active_delimiter(),
+            ';'
+        );
+
+        // Pressing Enter on Delimiter advances to Step 2 (OutputPath) without exporting yet.
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Enter));
+        {
+            let exp = app
+                .session_manager
+                .active_session()
+                .csv_export
+                .as_ref()
+                .unwrap();
+            assert_eq!(exp.focus, CsvExportFocus::OutputPath);
+            assert!(matches!(exp.phase, CsvExportPhase::Configure { .. }));
+        }
+
+        // Clear and enter a custom temp file name, then press Enter to start export.
+        let tmp_path = std::env::temp_dir().join(format!(
+            "frog_csv_test_{}.csv",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp_path);
+        app.handle_key(key(KeyModifiers::CONTROL, KeyCode::Char('u')));
+        let path_str = tmp_path.display().to_string();
+        for ch in path_str.chars() {
+            app.handle_key(key(KeyModifiers::NONE, KeyCode::Char(ch)));
+        }
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Enter));
+
+        // Wait for background writer thread to finish.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            app.session_manager.poll_export();
+            if matches!(
+                app.session_manager
+                    .active_session()
+                    .csv_export
+                    .as_ref()
+                    .map(|e| &e.phase),
+                Some(CsvExportPhase::Done { .. }) | Some(CsvExportPhase::Error { .. })
+            ) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        match app
+            .session_manager
+            .active_session()
+            .csv_export
+            .as_ref()
+            .map(|e| &e.phase)
+        {
+            Some(CsvExportPhase::Done { stats, .. }) => {
+                assert_eq!(stats.rows_written, 2);
+            }
+            other => panic!("expected Done phase, got {:?}", other),
+        }
+
+        let content = std::fs::read_to_string(&tmp_path).unwrap();
+        let _ = std::fs::remove_file(&tmp_path);
+        assert_eq!(content, "id;name\n1;Alice, Jr.\n2;Bob\n");
+
+        // Close popup with Enter.
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Enter));
+        assert!(app.session_manager.active_session().csv_export.is_none());
+    }
+
+    #[test]
+    fn csv_export_from_empty_results_shows_status_and_stays() {
+        let mut app = test_app();
+        app.show_startup_help = false;
+        app.active_window = ActiveWindow::Results;
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Char('e')));
+        assert_eq!(app.active_window, ActiveWindow::Results);
+        assert!(app.session_manager.active_session().csv_export.is_none());
+        assert_eq!(
+            app.session_manager
+                .active_session()
+                .status_message
+                .as_deref(),
+            Some("No table results to export")
+        );
+    }
+
+    #[test]
+    fn csv_export_from_explorer_guards_non_tables() {
+        use crate::db::session_manager::{ExplorerGroup, ExplorerSchema, ExplorerTable};
+        let mut app = test_app();
+        app.show_startup_help = false;
+        {
+            let s = app.session_manager.active_session_mut();
+            s.mode = SessionMode::DbExplorer;
+            s.explorer_loaded = true;
+            s.explorer_schemas = vec![ExplorerSchema {
+                name: "HR".into(),
+                expanded: true,
+                groups: Some(vec![ExplorerGroup {
+                    key: "TABLES".into(),
+                    count: 1,
+                    expanded: true,
+                    objects: Some(vec![ExplorerTable {
+                        name: "EMPLOYEES".into(),
+                        kind: "TABLE".into(),
+                        expanded: false,
+                        columns: None,
+                        load_error: None,
+                        preview: None,
+                        preview_loading: false,
+                        preview_req: 0,
+                        preview_error: None,
+                        ddl: None,
+                        ddl_loading: false,
+                        ddl_error: None,
+                    }]),
+                    load_error: None,
+                }]),
+                load_error: None,
+            }];
+            // Cursor 0 is the Schema row -> not exportable.
+            s.explorer_cursor = 0;
+        }
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Char('e')));
+        assert!(app.session_manager.active_session().csv_export.is_none());
+        assert!(app
+            .session_manager
+            .active_session()
+            .status_message
+            .as_deref()
+            .unwrap()
+            .contains("Select a table"));
+
+        // Cursor 2 is HR.EMPLOYEES table -> explorer_export_target returns Some(Table).
+        app.session_manager.active_session_mut().explorer_cursor = 2;
+        let target = app.session_manager.explorer_export_target();
+        assert!(matches!(
+            target,
+            Some(crate::db::export::ExportSource::Table { ref schema, ref name, .. })
+                if schema == "HR" && name == "EMPLOYEES"
+        ));
+    }
+
+    #[test]
+    fn csv_export_custom_delimiter_preserves_jk_and_1_to_5_shortcuts_and_upper_q_closes() {
+        use crate::db::export::{CsvExportPhase, CsvExportStats};
+        let mut app = test_app();
+        app.show_startup_help = false;
+        app.active_window = ActiveWindow::Results;
+        {
+            let s = app.session_manager.active_session_mut();
+            s.results.push(QueryRow {
+                columns: vec!["a".into()],
+                rows: vec![vec!["1".into()]],
+                page_size: 100,
+                total_fetched: 1,
+                ..Default::default()
+            });
+        }
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Char('e')));
+        // Jump to Custom (index 4) with '5'.
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Char('5')));
+        assert_eq!(
+            app.session_manager
+                .active_session()
+                .csv_export
+                .as_ref()
+                .unwrap()
+                .delimiter_idx,
+            4
+        );
+        // Typing '~' sets custom_delimiter.
+        app.handle_key(key(KeyModifiers::SHIFT, KeyCode::Char('~')));
+        assert_eq!(
+            app.session_manager
+                .active_session()
+                .csv_export
+                .as_ref()
+                .unwrap()
+                .custom_delimiter,
+            '~'
+        );
+        // Pressing 'k' while on Custom must navigate up (NOT overwrite custom_delimiter).
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Char('k')));
+        {
+            let exp = app
+                .session_manager
+                .active_session()
+                .csv_export
+                .as_ref()
+                .unwrap();
+            assert_eq!(exp.delimiter_idx, 3);
+            assert_eq!(exp.custom_delimiter, '~');
+        }
+        // Jump back to Custom ('5') then press '1' -> must jump to Comma (0).
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Char('5')));
+        app.handle_key(key(KeyModifiers::NONE, KeyCode::Char('1')));
+        {
+            let exp = app
+                .session_manager
+                .active_session()
+                .csv_export
+                .as_ref()
+                .unwrap();
+            assert_eq!(exp.delimiter_idx, 0);
+            assert_eq!(exp.custom_delimiter, '~');
+        }
+        // Uppercase 'Q' must close Done/Error modal.
+        app.session_manager
+            .active_session_mut()
+            .csv_export
+            .as_mut()
+            .unwrap()
+            .phase = CsvExportPhase::Done {
+            path: "out.csv".into(),
+            delimiter: ',',
+            stats: CsvExportStats {
+                rows_written: 1,
+                bytes_written: 4,
+                elapsed_ms: 1,
+            },
+        };
+        app.handle_key(key(KeyModifiers::SHIFT, KeyCode::Char('Q')));
+        assert!(app.session_manager.active_session().csv_export.is_none());
+    }
+
+    #[test]
+    fn results_export_clears_stale_last_sql_and_restores_raw_in_memory_cells() {
+        use crate::db::connection::QueryRowRawMeta;
+        use crate::db::export::ExportSource;
+        let mut app = test_app();
+        app.show_startup_help = false;
+
+        // 1. After SELECT * FROM users, running non-paginatable SHOW must clear last_sql.
+        {
+            let s = app.session_manager.active_session_mut();
+            s.is_connected = true;
+            s.conn_dialog.db_type = crate::db::DbType::Postgres;
+            s.last_sql = Some("SELECT * FROM users".into());
+        }
+        app.session_manager.execute_query("SHOW server_version");
+        assert_eq!(app.session_manager.active_session().last_sql, None);
+
+        // 2. An errored result must NOT export a stale last_sql.
+        {
+            let s = app.session_manager.active_session_mut();
+            s.pending_query = false;
+            s.last_sql = Some("SELECT * FROM users".into());
+            s.results.clear();
+            s.results.push(QueryRow {
+                is_error: true,
+                error_msg: Some("boom".into()),
+                ..Default::default()
+            });
+        }
+        assert!(app.session_manager.results_export_target().is_none());
+
+        // 3. InMemory export restores SQL NULLs to "" (keeping literal "(NULL)")
+        //    and restores untruncated values from raw_meta.
+        let mut raw_meta = QueryRowRawMeta::default();
+        raw_meta.record_null(0, 1);
+        raw_meta.record_truncated(1, 0, "FULL_UNTRUNCATED_VALUE".into());
+        {
+            let s = app.session_manager.active_session_mut();
+            s.is_connected = false;
+            s.last_sql = None;
+            s.results.clear();
+            s.results.push(QueryRow {
+                columns: vec!["txt".into(), "opt".into()],
+                rows: vec![
+                    vec!["(NULL)".into(), "(NULL)".into()],
+                    vec!["FULL…[…truncated 10 bytes]".into(), "ok".into()],
+                ],
+                total_fetched: 2,
+                raw_meta,
+                ..Default::default()
+            });
+        }
+        match app.session_manager.results_export_target() {
+            Some(ExportSource::InMemory { rows, warning, .. }) => {
+                assert_eq!(rows[0], vec!["(NULL)", ""]);
+                assert_eq!(rows[1], vec!["FULL_UNTRUNCATED_VALUE", "ok"]);
+                assert!(warning.is_none());
+            }
+            other => panic!("expected InMemory target, got {:?}", other),
+        }
+
+        // 4. Disconnected truncated result warns about partial loaded rows.
+        {
+            let s = app.session_manager.active_session_mut();
+            s.is_connected = false;
+            s.results.last_mut().unwrap().truncated = true;
+        }
+        match app.session_manager.results_export_target() {
+            Some(ExportSource::InMemory {
+                warning: Some(w), ..
+            }) => {
+                assert!(w.contains("only 2 loaded rows"), "unexpected warning: {w}");
+                assert!(w.contains("reconnect"), "unexpected warning: {w}");
+            }
+            other => panic!("expected partial-export warning, got {:?}", other),
+        }
+
+        // 5. SELECT ... FOR UPDATE clears last_sql and falls back to InMemory
+        //    (never wrapped in count_sql / subquery).
+        for db_type in [crate::db::DbType::Postgres, crate::db::DbType::Oracle] {
+            {
+                let s = app.session_manager.active_session_mut();
+                s.is_connected = true;
+                s.conn_dialog.db_type = db_type;
+                s.last_sql = Some("SELECT * FROM emp".into());
+            }
+            app.session_manager
+                .execute_query("SELECT * FROM emp FOR UPDATE");
+            assert_eq!(app.session_manager.active_session().last_sql, None);
+            app.session_manager.active_session_mut().pending_query = false;
+            assert!(matches!(
+                app.session_manager.results_export_target(),
+                Some(ExportSource::InMemory { .. })
+            ));
+        }
     }
 }

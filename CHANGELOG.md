@@ -2,6 +2,52 @@
 
 All notable changes to frog are documented here.
 
+## [0.20.0] - 2026-12-22
+
+### Added
+- Streaming CSV export triggered by pressing `e` when focused on a table
+  (both in the main Query view `Results` pane and in the `F12` DB Explorer):
+  - Pre-export row counting and sample-based file size estimation (samples up
+    to 200 rows / 2 MiB, reports exact size for small tables without an extra
+    `COUNT(*)`, or runs `COUNT(*)` and displays row count, average row size,
+    and approximate file size before export begins).
+  - Centered two-step modal popup: **Step 1 — CSV Delimiter** (`,`, `;`, `\t`,
+    `|`, or custom character, recalculating estimated size live) followed by
+    **Step 2 — Output file name** (editable path with `~/` expansion,
+    overwrite warning, and validation), responsive compact layout on short
+    terminals, animated progress bar, and clean cancellation (`Esc`/`Ctrl+C`).
+  - Bounded-memory streaming for arbitrarily large tables: Oracle streams via
+    `prefetch_rows(1000)` + 64 KiB `BufWriter` with zero per-row `Vec`
+    allocations; PostgreSQL streams via `COPY (...) TO STDOUT` over a 64 KiB
+    buffer (with bounded `NO SCROLL CURSOR` fallback for non-ASCII delimiters
+    or duplicate column names), writing to a hidden sibling temp file and
+    atomically renaming on completion.
+  - Consistent CSV formatting across locales: numbers and PostgreSQL `money`
+    always export with `.` decimal separators (stripping thousands grouping),
+    `DATE`/`TIMESTAMP` columns export as `YYYY-MM-DD`, and `NULL` exports as
+    an empty field without mutating session NLS/`DateStyle` settings.
+
+### Changed
+- `scripts/release.sh` now packages each architecture as a single
+  `dist/frog-<arch>.tar.gz` archive containing both `frog-<arch>` and
+  `keybindings.yml` (dropped redundant `.zip` and bare `.gz` assets).
+
+### Fixed
+- `Ctrl+Z` suspend (`SIGTSTP`) now signals the entire foreground process group
+  (`kill(0, SIGTSTP)`) instead of only `frog`'s own PID, fixing hangs when
+  launched via `cargo run` or wrapper scripts, and unblocks/restores `SIG_DFL`
+  if a foreign library installed a custom handler.
+- Non-paginatable statements (`SHOW`, `EXPLAIN`, `DESCRIBE`,
+  `DML ... RETURNING`, `SELECT ... FOR UPDATE`) now clear `last_sql` so
+  neither `Ctrl+F` paging nor Results CSV export can run a stale earlier
+  query.
+- In-memory CSV exports (disconnected or non-re-runnable results) now restore
+  SQL `NULL`s to empty fields and preserve untruncated values up to 4 MiB,
+  showing a warning in the popup when rows or cells are partial.
+- Synchronized CSV export cancellation via `ExportCancelGate` so cancelling an
+  export never interrupts a prior or subsequent query, and ensured quit cleans
+  up any lingering `.frog.*.tmp` staging files.
+
 ## [0.19.0] - 2026-12-18
 
 ### Added

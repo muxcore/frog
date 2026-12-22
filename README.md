@@ -32,11 +32,13 @@ Prebuilt binaries for x86_64 and aarch64 are attached to every [GitHub release](
 
 ```bash
 # Pick the architecture of the machine that will run frog.
-curl -L -o frog.gz \
-  https://github.com/muxcore/frog/releases/latest/download/frog-x86_64.gz
-gunzip -f frog.gz
-chmod +x frog
-mv frog ~/.local/bin/          # or anywhere on $PATH
+curl -L -o frog.tar.gz \
+  https://github.com/muxcore/frog/releases/latest/download/frog-x86_64.tar.gz
+tar -xzf frog.tar.gz
+chmod +x frog-x86_64
+mv frog-x86_64 ~/.local/bin/frog   # or anywhere on $PATH
+# Optional: install the bundled default keybindings template
+mkdir -p ~/.config/frog && mv keybindings.yml ~/.config/frog/
 
 # Oracle still needs the matching-arch Instant Client at runtime:
 export LD_LIBRARY_PATH=/path/to/instantclient:$LD_LIBRARY_PATH
@@ -45,7 +47,7 @@ frog --help
 
 The release binaries are built in an Ubuntu 20.04 container, so they run on
 glibc 2.34 servers (see [Building for older glibc](#building-for-older-glibc-containers)).
-For ARM servers use `frog-aarch64.gz` and the ARM64 Instant Client. On a
+For ARM servers use `frog-aarch64.tar.gz` and the ARM64 Instant Client. On a
 `DPI-1047` error, point `LD_LIBRARY_PATH` at the directory containing
 `libclntsh.so`; some minimal systems also need `libaio` and `libgcc_s`.
 
@@ -120,7 +122,7 @@ via `LD_LIBRARY_PATH`) and `libgcc_s` — in the **matching architecture** (ARM
 servers need the ARM64 Instant Client).
 
 `./scripts/release.sh` builds both architectures and publishes them as
-`frog-x86_64.gz` + `frog-aarch64.gz` on the GitHub release
+`frog-x86_64.tar.gz` + `frog-aarch64.tar.gz` (each embedding `keybindings.yml`) on the GitHub release
 (`FROG_ARCHES="x86_64"` limits it to one arch).
 
 > **ARM builds on an x86_64 host** run the build container under QEMU emulation
