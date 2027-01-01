@@ -2,6 +2,77 @@
 
 All notable changes to frog are documented here.
 
+## [0.21.0] - 2027-01-01
+
+### Added
+- Expanded `F6` Performance & DBA Dashboard with engine-separated diagnostic,
+  OS/HA, and Oracle Exadata views:
+  - **Oracle (21 views)** grouped into `CORE`, `DIAG`, `OS/HA`, and `EXADATA`:
+    - Diagnostics (no Diagnostics/Tuning Pack required): Live System Metrics
+      (`v$sysmetric` 60s rates, fallback `v$sysstat`), DB Time Model
+      (`v$sys_time_model`), Active TEMP Segment Usage (`v$tempseg_usage`,
+      fallback `v$sort_segment`), and Resource Limits & High-Water Marks
+      (`v$resource_limit`).
+    - OS & RAC/HA: Host OS CPU, Load & Memory (`v$osstat`, fallback
+      `SYS_CONTEXT('USERENV', ...)`), and RAC / HA Cluster Nodes & Session Load
+      (`gv$instance` + `gv$session`, fallback `SYS_CONTEXT`).
+    - Oracle Exadata: Smart Scan Offload by SQL (`v$sql` offload eligible,
+      returned & interconnect MB + `offload_saved_pct`), Offload / Storage
+      Index / Flash Cache Totals (`v$sysstat`), Exadata Cell Wait Events
+      (`v$system_event`), Storage Cells (`v$cell`, manual-only), and Cell I/O
+      Reasons (`v$cell_ioreason`, manual-only, fallback `v$sysstat`).
+  - **PostgreSQL (18 views)** grouped into `CORE`, `DIAG`, and `OS/HA`:
+    - Diagnostics & Storage: Low-Level I/O Profile (`pg_stat_io` PG 16+,
+      fallback `pg_stat_database`), Checkpointer & Bgwriter Health
+      (`pg_stat_checkpointer` PG 17+, fallback `pg_stat_bgwriter`), WAL
+      Generation & Buffer Pressure (`pg_stat_wal` PG 14+, fallback WAL
+      `pg_settings`), Live Maintenance Progress (`pg_stat_progress_vacuum` /
+      `create_index` / `analyze`, fallback `pg_stat_progress_vacuum`), Unused &
+      Low-Usage Indexes (`pg_stat_user_indexes`, manual-only), and Lock Summary
+      by Type & Mode (`pg_locks`).
+    - OS & HA / Replication: HA Role, Replication Lag & Slots (standby-safe
+      `pg_stat_replication` + `pg_replication_slots`, fallback HA role &
+      uptime) and Host OS Metrics via EDB `system_stats` extension (gracefully
+      falling back to native PostgreSQL server info, uptime, version, and temp
+      spill when the extension is absent).
+  - `[` / `]` hotkeys in `F6` to jump directly between query categories, vertical
+    scrollbar on the query list, category badges, and inline bars for new
+    metrics (`OFFLOAD_SAVED_PCT`, `ELIGIBLE_MB`, `LAG_MB`, `UTIL_PCT`, etc.).
+- Expanded `F2` Session Browser to 11 sortable columns with horizontal
+  scrolling (`←`/`→`, `h`/`l`, `Shift+Scroll`, and trackpad horizontal scroll):
+  - Shows sign-on **`OS User`** (Oracle `v$session.osuser` / Postgres GSSAPI
+    principal or mTLS `client_dn`), sign-on **`Machine`** (Oracle
+    `v$session.machine` / Postgres `client_hostname` or `client_addr`),
+    **`RAC/Node`** / **`HA Node`** (Oracle `inst_id:instance_name@host_name`
+    via `gv$session` + `gv$instance` with automatic fallback to local
+    `v$session` + `SYS_CONTEXT`, and Postgres `PRIMARY`/`STANDBY@server_addr`),
+    and **`Service`** / **`Type`** (Oracle `service_name` / Postgres
+    `backend_type`).
+  - Cross-node Oracle `GV$SQL` lookup by `INST_ID` (with `V$SQL` fallback) when
+    inspecting session SQL on another RAC node.
+
+### Changed
+- `F6` live auto-refresh (`a`) now respects per-query `allow_auto_refresh` so
+  heavy / cell-interconnect views (`V$CELL`, `V$CELL_IOREASON`, `SIZE`, `UIDX`)
+  still update the top telemetry strip (`auto:snap-only(a)`) without polling
+  heavy storage queries automatically.
+- `F6` privilege/compatibility fallback now also catches `ORA-00904`, `42703`,
+  and `42883` (missing column/function/extension) and displays a PostgreSQL
+  `GRANT pg_monitor` hint on `42501` permission errors.
+- `F2` Session Browser computes column widths across the full filtered/sorted
+  list so widths stay stable while scrolling vertically, clamps right-scroll
+  when all columns already fit, and labels Oracle local fallback as
+  `v$session (local)`.
+
+### Fixed
+- Aligned `F6` auto-refresh status label (`auto:30s(a)`) with the actual 30s
+  refresh interval.
+- Prevented Oracle `GV$SQL` → `V$SQL` SQL lookup fallback from returning a
+  stale `GV$SQL` privilege error when `V$SQL` executes cleanly with zero rows.
+- Restricted PostgreSQL `F2` session-list fallback to SQLSTATEs `42703`,
+  `42P01`, `42883`, and `42501` so connection loss or query cancellations are
+  never masked.
+
 ## [0.20.0] - 2026-12-22
 
 ### Added

@@ -2030,6 +2030,20 @@ pub(crate) fn verbose_pg_error(e: &postgres::Error) -> String {
     }
 }
 
+/// SQLSTATEs indicating an optional view, column, function, or privilege is
+/// unavailable on this PostgreSQL version/role (safe to trigger a fallback).
+/// Network, cancellation, or server errors return false so they are never
+/// masked by a fallback query.
+pub(crate) fn is_pg_compat_or_priv_sqlstate(code: &str) -> bool {
+    matches!(code, "42703" | "42P01" | "42883" | "42501")
+}
+
+fn is_pg_compat_or_priv_error(e: &postgres::Error) -> bool {
+    e.as_db_error()
+        .map(|db| is_pg_compat_or_priv_sqlstate(db.code().code()))
+        .unwrap_or(false)
+}
+
 /// Unbounded `SELECT *` for a relation, used as the base for preview paging.
 pub(crate) fn pg_relation_select(schema: &str, table: &str) -> String {
     format!(
@@ -2107,36 +2121,87 @@ impl DbConnection for PgConnection {
         // Diet list query: only the columns the F2 table shows, plus a
         // 40-char query head for the SQL_ID slot. The full query text is
         // NEVER fetched here (per-row `session_sql` pulls it on demand).
-        let sql = "SELECT pid, usename, COALESCE(state,''), COALESCE(client_addr::text,''), \
-                   COALESCE(application_name,''), LEFT(COALESCE(NULLIF(query,''),''), 40), \
+        // Primary query also joins pg_stat_gssapi / pg_stat_ssl for external
+        // sign-on identity and reports HA role + server address.
+        let rich_sql = "SELECT a.pid, \
+                   COALESCE(a.usename, ''), \
+                   COALESCE(NULLIF(g.principal, ''), NULLIF(s.client_dn, ''), ''), \
+                   COALESCE(a.state, ''), \
+                   COALESCE(NULLIF(a.client_hostname, ''), host(a.client_addr), 'local'), \
+                   CASE WHEN pg_is_in_recovery() THEN 'STANDBY' ELSE 'PRIMARY' END \
+                     || '@' || COALESCE(host(inet_server_addr()), 'local'), \
+                   COALESCE(NULLIF(a.backend_type, ''), a.datname, ''), \
+                   COALESCE(a.application_name, ''), \
+                   LEFT(COALESCE(NULLIF(a.query, ''), ''), 40), \
+                   a.backend_start::text \
+                   FROM pg_stat_activity a \
+                   LEFT JOIN pg_stat_ssl s ON s.pid = a.pid \
+                   LEFT JOIN pg_stat_gssapi g ON g.pid = a.pid \
+                   WHERE a.datname = current_database() \
+                     AND a.pid <> pg_backend_pid() \
+                   ORDER BY a.backend_start DESC";
+        let fallback_sql = "SELECT pid, \
+                   COALESCE(usename, ''), \
+                   '', \
+                   COALESCE(state, ''), \
+                   COALESCE(NULLIF(client_hostname, ''), host(client_addr), 'local'), \
+                   CASE WHEN pg_is_in_recovery() THEN 'STANDBY' ELSE 'PRIMARY' END \
+                     || '@' || COALESCE(host(inet_server_addr()), 'local'), \
+                   COALESCE(datname, ''), \
+                   COALESCE(application_name, ''), \
+                   LEFT(COALESCE(NULLIF(query, ''), ''), 40), \
                    backend_start::text \
-                   FROM pg_stat_activity WHERE datname = current_database() \
-                   AND pid <> pg_backend_pid() ORDER BY backend_start DESC";
+                   FROM pg_stat_activity \
+                   WHERE datname = current_database() \
+                     AND pid <> pg_backend_pid() \
+                   ORDER BY backend_start DESC";
+
         let mut client = self
             .client
             .lock()
             .map_err(|e| anyhow::anyhow!("connection locked: {}", e))?;
-        let stmt = client.prepare(sql).map_err(|e| anyhow::anyhow!("{}", e))?;
-        let rows = client
-            .query(&stmt, &[])
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        let rows = match client
+            .prepare(rich_sql)
+            .and_then(|stmt| client.query(&stmt, &[]))
+        {
+            Ok(r) => r,
+            Err(e) if is_pg_compat_or_priv_error(&e) => {
+                // Graceful fallback only for older PG (< 12 lacking
+                // pg_stat_gssapi / backend_type) or restricted pg_stat_ssl
+                // permissions — preserve connection/cancellation errors intact.
+                let stmt = client
+                    .prepare(fallback_sql)
+                    .map_err(|fe| anyhow::anyhow!("{}", verbose_pg_error(&fe)))?;
+                client
+                    .query(&stmt, &[])
+                    .map_err(|fe| anyhow::anyhow!("{}", verbose_pg_error(&fe)))?
+            }
+            Err(e) => return Err(anyhow::anyhow!("{}", verbose_pg_error(&e))),
+        };
         let mut out = Vec::new();
         for row in rows {
             let pid: i32 = row.try_get(0).unwrap_or(0);
             let username: String = row.try_get(1).unwrap_or_default();
-            let state: String = row.try_get(2).unwrap_or_default();
-            let client_addr: String = row.try_get(3).unwrap_or_default();
-            let app: String = row.try_get(4).unwrap_or_default();
-            let query_head: String = row.try_get(5).unwrap_or_default();
-            let started: String = row.try_get(6).unwrap_or_default();
+            let auth_user: String = row.try_get(2).unwrap_or_default();
+            let state: String = row.try_get(3).unwrap_or_default();
+            let client_host: String = row.try_get(4).unwrap_or_default();
+            let ha_node: String = row.try_get(5).unwrap_or_default();
+            let backend_type: String = row.try_get(6).unwrap_or_default();
+            let app: String = row.try_get(7).unwrap_or_default();
+            let query_head: String = row.try_get(8).unwrap_or_default();
+            let started: String = row.try_get(9).unwrap_or_default();
             // Already capped server-side via LEFT(...,40); just flatten.
             let short_query: String = query_head.replace('\n', " ");
             out.push(DbSessionInfo {
                 sid: pid,
                 serial: 0,
                 username,
+                osuser: auth_user,
                 status: if state.is_empty() { "?".into() } else { state },
-                machine: client_addr,
+                machine: client_host,
+                ha_node,
+                service_name: backend_type,
+                inst_id: None,
                 program: app,
                 sql_id: short_query,
                 sql_child_number: None,
@@ -3031,5 +3096,19 @@ mod tests {
         assert_eq!(format_pg_csv_cell("$1,234.56", PgCsvColKind::Money), "1234.56");
         assert_eq!(format_pg_csv_cell("1.234,56 €", PgCsvColKind::Money), "1234.56");
         assert_eq!(format_pg_csv_cell("-$1,234.56", PgCsvColKind::Money), "-1234.56");
+    }
+
+    #[test]
+    fn pg_compat_or_priv_sqlstate_only_matches_expected_codes() {
+        for ok in ["42703", "42P01", "42883", "42501"] {
+            assert!(is_pg_compat_or_priv_sqlstate(ok), "expected fallback for {}", ok);
+        }
+        for bad in ["08006", "57014", "42803", "42601", "XX000", ""] {
+            assert!(
+                !is_pg_compat_or_priv_sqlstate(bad),
+                "must NOT swallow non-compat error {}",
+                bad
+            );
+        }
     }
 }

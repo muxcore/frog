@@ -1009,15 +1009,55 @@ impl OracleConnection {
     }
 
     pub fn query_v_session(&self) -> Result<Vec<DbSessionInfo>, anyhow::Error> {
-        let sql = r#"
-            SELECT s.sid, s.serial#, s.username, s.status,
-                   s.machine, s.program, s.sql_id, s.sql_child_number,
+        // Primary: RAC-aware query across all cluster nodes (GV$SESSION + GV$INSTANCE)
+        // exposing sign-on OS user, client machine, RAC node/host, and HA service.
+        let gv_sql = r#"
+            SELECT s.inst_id, i.instance_name, i.host_name,
+                   s.sid, s.serial#, s.username, s.osuser, s.status,
+                   s.machine, s.service_name, s.program, s.sql_id, s.sql_child_number,
                    TO_CHAR(s.logon_time, 'YYYY-MM-DD HH24:MI:SS') AS logon_time
-            FROM v$session s
+            FROM gv$session s
+            LEFT JOIN gv$instance i ON i.inst_id = s.inst_id
             WHERE s.type != 'BACKGROUND'
-              AND s.sid != SYS_CONTEXT('USERENV', 'SID')
+              AND NOT (s.inst_id = TO_NUMBER(SYS_CONTEXT('USERENV', 'INSTANCE'))
+                       AND s.sid = TO_NUMBER(SYS_CONTEXT('USERENV', 'SID')))
             ORDER BY s.logon_time DESC
         "#;
+        match self.run_oracle_session_query(gv_sql, true) {
+            Ok(sessions) => Ok(sessions),
+            Err(e) => {
+                let msg = e.to_string();
+                let priv_or_view_err = msg.contains("ORA-00942")
+                    || msg.contains("ORA-01031")
+                    || msg.contains("ORA-00904");
+                if !priv_or_view_err {
+                    return Err(e);
+                }
+                // Graceful fallback when GV$SESSION / GV$INSTANCE is not granted:
+                // stay on single-instance V$SESSION and read instance/host via
+                // SYS_CONTEXT('USERENV', ...), which needs no extra privileges.
+                let v_sql = r#"
+                    SELECT TO_NUMBER(SYS_CONTEXT('USERENV', 'INSTANCE')) AS inst_id,
+                           SYS_CONTEXT('USERENV', 'INSTANCE_NAME') AS instance_name,
+                           SYS_CONTEXT('USERENV', 'SERVER_HOST') AS host_name,
+                           s.sid, s.serial#, s.username, s.osuser, s.status,
+                           s.machine, s.service_name, s.program, s.sql_id, s.sql_child_number,
+                           TO_CHAR(s.logon_time, 'YYYY-MM-DD HH24:MI:SS') AS logon_time
+                    FROM v$session s
+                    WHERE s.type != 'BACKGROUND'
+                      AND s.sid != SYS_CONTEXT('USERENV', 'SID')
+                    ORDER BY s.logon_time DESC
+                "#;
+                self.run_oracle_session_query(v_sql, false)
+            }
+        }
+    }
+
+    fn run_oracle_session_query(
+        &self,
+        sql: &str,
+        is_gv: bool,
+    ) -> Result<Vec<DbSessionInfo>, anyhow::Error> {
         let mut stmt = self
             .conn
             .statement(sql)
@@ -1029,12 +1069,19 @@ impl OracleConnection {
 
         for row_result in rows {
             let row = row_result?;
+            let inst_id: Option<i32> = row.get("INST_ID").unwrap_or(None);
+            let inst_name: String = row.get("INSTANCE_NAME").unwrap_or_default();
+            let host_name: String = row.get("HOST_NAME").unwrap_or_default();
             sessions.push(DbSessionInfo {
                 sid: row.get("SID").unwrap_or(0),
                 serial: row.get("SERIAL#").unwrap_or(0),
                 username: row.get("USERNAME").unwrap_or_default(),
+                osuser: row.get("OSUSER").unwrap_or_default(),
                 status: row.get("STATUS").unwrap_or_default(),
                 machine: row.get("MACHINE").unwrap_or_default(),
+                ha_node: format_oracle_ha_node(inst_id, &inst_name, &host_name),
+                service_name: row.get("SERVICE_NAME").unwrap_or_default(),
+                inst_id: if is_gv { inst_id } else { None },
                 program: row.get("PROGRAM").unwrap_or_default(),
                 sql_id: row.get("SQL_ID").unwrap_or_default(),
                 sql_child_number: row.get("SQL_CHILD_NUMBER").unwrap_or(None),
@@ -1059,21 +1106,54 @@ impl OracleConnection {
         if !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return Err(anyhow::anyhow!("unexpected SQL_ID value"));
         }
-        let sql = format!(
-            "SELECT SUBSTR(SQL_TEXT, 1, 1000) AS SQL_PREVIEW FROM V$SQL WHERE SQL_ID = '{}' AND ROWNUM = 1",
-            id
-        );
-        let mut stmt = self
-            .conn
-            .statement(&sql)
-            .build()
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
-        let rows = stmt.query(&[]).map_err(|e| anyhow::anyhow!("{}", e))?;
-        for row_result in rows {
-            let row = row_result.map_err(|e| anyhow::anyhow!("{}", e))?;
-            let short: Option<String> = row.get("SQL_PREVIEW").unwrap_or(None);
-            if let Some(t) = short.filter(|t| !t.trim().is_empty()) {
-                return Ok(t);
+        let queries: Vec<String> = match info.inst_id {
+            Some(inst_id) => vec![
+                format!(
+                    "SELECT SUBSTR(SQL_TEXT, 1, 1000) AS SQL_PREVIEW FROM GV$SQL WHERE INST_ID = {} AND SQL_ID = '{}' AND ROWNUM = 1",
+                    inst_id, id
+                ),
+                format!(
+                    "SELECT SUBSTR(SQL_TEXT, 1, 1000) AS SQL_PREVIEW FROM V$SQL WHERE SQL_ID = '{}' AND ROWNUM = 1",
+                    id
+                ),
+            ],
+            None => vec![format!(
+                "SELECT SUBSTR(SQL_TEXT, 1, 1000) AS SQL_PREVIEW FROM V$SQL WHERE SQL_ID = '{}' AND ROWNUM = 1",
+                id
+            )],
+        };
+        let mut last_err: Option<anyhow::Error> = None;
+        let mut any_succeeded = false;
+        for sql in queries {
+            let mut stmt = match self.conn.statement(&sql).build() {
+                Ok(s) => s,
+                Err(e) => {
+                    last_err = Some(anyhow::anyhow!("{}", e));
+                    continue;
+                }
+            };
+            let rows = match stmt.query(&[]) {
+                Ok(r) => {
+                    any_succeeded = true;
+                    last_err = None;
+                    r
+                }
+                Err(e) => {
+                    last_err = Some(anyhow::anyhow!("{}", e));
+                    continue;
+                }
+            };
+            for row_result in rows {
+                let row = row_result.map_err(|e| anyhow::anyhow!("{}", e))?;
+                let short: Option<String> = row.get("SQL_PREVIEW").unwrap_or(None);
+                if let Some(t) = short.filter(|t| !t.trim().is_empty()) {
+                    return Ok(t);
+                }
+            }
+        }
+        if !any_succeeded {
+            if let Some(e) = last_err {
+                return Err(e);
             }
         }
         Err(anyhow::anyhow!(
@@ -1082,7 +1162,7 @@ impl OracleConnection {
         ))
     }
 
-    /// Full SQL text for a session entry, resolved through `V$SQL` by SQL_ID.
+    /// Full SQL text for a session entry, resolved through `GV$SQL`/`V$SQL` by SQL_ID.
     pub fn session_sql_text(&self, info: &DbSessionInfo) -> anyhow::Result<String> {
         let id = info.sql_id.trim();
         if id.is_empty() {
@@ -1098,32 +1178,67 @@ impl OracleConnection {
         // Wire-saving: fetch only a SUBSTR prefix of the CLOB plus its length
         // so huge statements don't cross the wire in full; over-long text
         // gets the standard […truncated N bytes] marker.
-        let sql = format!(
-            "SELECT DBMS_LOB.SUBSTR(SQL_FULLTEXT, 2000, 1), DBMS_LOB.GETLENGTH(SQL_FULLTEXT), \
-             SUBSTR(SQL_TEXT, 1, 2000) FROM V$SQL WHERE SQL_ID = '{}' AND ROWNUM = 1",
-            id
-        );
-        let mut stmt = self
-            .conn
-            .statement(&sql)
-            .build()
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
-        let rows = stmt.query(&[]).map_err(|e| anyhow::anyhow!("{}", e))?;
-        for row_result in rows {
-            let row = row_result.map_err(|e| anyhow::anyhow!("{}", e))?;
-            // SQL_FULLTEXT is a CLOB; fall back to the (1000-char) SQL_TEXT.
-            let full: Option<String> = row.get(0).unwrap_or(None);
-            let full_len: Option<i64> = row.get(1).unwrap_or(None);
-            if let Some(t) = full.filter(|t| !t.trim().is_empty()) {
-                if full_len.unwrap_or(0) as usize > t.len() {
-                    let omitted = (full_len.unwrap_or(0) as usize).saturating_sub(t.len());
-                    return Ok(format!("{}[…truncated {} bytes]", t, omitted));
+        let queries: Vec<String> = match info.inst_id {
+            Some(inst_id) => vec![
+                format!(
+                    "SELECT DBMS_LOB.SUBSTR(SQL_FULLTEXT, 2000, 1), DBMS_LOB.GETLENGTH(SQL_FULLTEXT), \
+                     SUBSTR(SQL_TEXT, 1, 2000) FROM GV$SQL WHERE INST_ID = {} AND SQL_ID = '{}' AND ROWNUM = 1",
+                    inst_id, id
+                ),
+                format!(
+                    "SELECT DBMS_LOB.SUBSTR(SQL_FULLTEXT, 2000, 1), DBMS_LOB.GETLENGTH(SQL_FULLTEXT), \
+                     SUBSTR(SQL_TEXT, 1, 2000) FROM V$SQL WHERE SQL_ID = '{}' AND ROWNUM = 1",
+                    id
+                ),
+            ],
+            None => vec![format!(
+                "SELECT DBMS_LOB.SUBSTR(SQL_FULLTEXT, 2000, 1), DBMS_LOB.GETLENGTH(SQL_FULLTEXT), \
+                 SUBSTR(SQL_TEXT, 1, 2000) FROM V$SQL WHERE SQL_ID = '{}' AND ROWNUM = 1",
+                id
+            )],
+        };
+        let mut last_err: Option<anyhow::Error> = None;
+        let mut any_succeeded = false;
+        for sql in queries {
+            let mut stmt = match self.conn.statement(&sql).build() {
+                Ok(s) => s,
+                Err(e) => {
+                    last_err = Some(anyhow::anyhow!("{}", e));
+                    continue;
                 }
-                return Ok(truncate_display_value(t));
+            };
+            let rows = match stmt.query(&[]) {
+                Ok(r) => {
+                    any_succeeded = true;
+                    last_err = None;
+                    r
+                }
+                Err(e) => {
+                    last_err = Some(anyhow::anyhow!("{}", e));
+                    continue;
+                }
+            };
+            for row_result in rows {
+                let row = row_result.map_err(|e| anyhow::anyhow!("{}", e))?;
+                // SQL_FULLTEXT is a CLOB; fall back to the (1000-char) SQL_TEXT.
+                let full: Option<String> = row.get(0).unwrap_or(None);
+                let full_len: Option<i64> = row.get(1).unwrap_or(None);
+                if let Some(t) = full.filter(|t| !t.trim().is_empty()) {
+                    if full_len.unwrap_or(0) as usize > t.len() {
+                        let omitted = (full_len.unwrap_or(0) as usize).saturating_sub(t.len());
+                        return Ok(format!("{}[…truncated {} bytes]", t, omitted));
+                    }
+                    return Ok(truncate_display_value(t));
+                }
+                let short: Option<String> = row.get(2).unwrap_or(None);
+                if let Some(t) = short.filter(|t| !t.trim().is_empty()) {
+                    return Ok(truncate_display_value(t));
+                }
             }
-            let short: Option<String> = row.get(2).unwrap_or(None);
-            if let Some(t) = short.filter(|t| !t.trim().is_empty()) {
-                return Ok(truncate_display_value(t));
+        }
+        if !any_succeeded {
+            if let Some(e) = last_err {
+                return Err(e);
             }
         }
         Err(anyhow::anyhow!(
@@ -1132,7 +1247,7 @@ impl OracleConnection {
         ))
     }
 
-    /// Uncapped full SQL text for a session entry, resolved through `V$SQL`
+    /// Uncapped full SQL text for a session entry, resolved through `GV$SQL`/`V$SQL`
     /// by `SQL_ID` (used as fallback for `EXPLAIN PLAN`, which requires the
     /// complete, untruncated statement without display markers).
     pub fn session_sql_full_text(&self, info: &DbSessionInfo) -> anyhow::Result<String> {
@@ -1147,25 +1262,58 @@ impl OracleConnection {
         if !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return Err(anyhow::anyhow!("unexpected SQL_ID value"));
         }
-        let sql = format!(
-            "SELECT SQL_FULLTEXT, SQL_TEXT FROM V$SQL WHERE SQL_ID = '{}' AND ROWNUM = 1",
-            id
-        );
-        let mut stmt = self
-            .conn
-            .statement(&sql)
-            .build()
-            .map_err(|e| anyhow::anyhow!("{}", e))?;
-        let rows = stmt.query(&[]).map_err(|e| anyhow::anyhow!("{}", e))?;
-        for row_result in rows {
-            let row = row_result.map_err(|e| anyhow::anyhow!("{}", e))?;
-            let full: Option<String> = row.get(0).unwrap_or(None);
-            if let Some(t) = full.filter(|t| !t.trim().is_empty()) {
-                return Ok(t);
+        let queries: Vec<String> = match info.inst_id {
+            Some(inst_id) => vec![
+                format!(
+                    "SELECT SQL_FULLTEXT, SQL_TEXT FROM GV$SQL WHERE INST_ID = {} AND SQL_ID = '{}' AND ROWNUM = 1",
+                    inst_id, id
+                ),
+                format!(
+                    "SELECT SQL_FULLTEXT, SQL_TEXT FROM V$SQL WHERE SQL_ID = '{}' AND ROWNUM = 1",
+                    id
+                ),
+            ],
+            None => vec![format!(
+                "SELECT SQL_FULLTEXT, SQL_TEXT FROM V$SQL WHERE SQL_ID = '{}' AND ROWNUM = 1",
+                id
+            )],
+        };
+        let mut last_err: Option<anyhow::Error> = None;
+        let mut any_succeeded = false;
+        for sql in queries {
+            let mut stmt = match self.conn.statement(&sql).build() {
+                Ok(s) => s,
+                Err(e) => {
+                    last_err = Some(anyhow::anyhow!("{}", e));
+                    continue;
+                }
+            };
+            let rows = match stmt.query(&[]) {
+                Ok(r) => {
+                    any_succeeded = true;
+                    last_err = None;
+                    r
+                }
+                Err(e) => {
+                    last_err = Some(anyhow::anyhow!("{}", e));
+                    continue;
+                }
+            };
+            for row_result in rows {
+                let row = row_result.map_err(|e| anyhow::anyhow!("{}", e))?;
+                let full: Option<String> = row.get(0).unwrap_or(None);
+                if let Some(t) = full.filter(|t| !t.trim().is_empty()) {
+                    return Ok(t);
+                }
+                let short: Option<String> = row.get(1).unwrap_or(None);
+                if let Some(t) = short.filter(|t| !t.trim().is_empty()) {
+                    return Ok(t);
+                }
             }
-            let short: Option<String> = row.get(1).unwrap_or(None);
-            if let Some(t) = short.filter(|t| !t.trim().is_empty()) {
-                return Ok(t);
+        }
+        if !any_succeeded {
+            if let Some(e) = last_err {
+                return Err(e);
             }
         }
         Err(anyhow::anyhow!(
@@ -3629,13 +3777,40 @@ impl OracleConnection {
     }
 }
 
+/// Format a concise RAC / HA node label for Oracle (`1:orcl1@dbhost01`).
+pub fn format_oracle_ha_node(inst_id: Option<i32>, inst_name: &str, host_name: &str) -> String {
+    let inst = inst_name.trim();
+    let host = host_name.trim();
+    let prefix = match (inst_id, inst.is_empty()) {
+        (Some(id), false) => format!("{}:{}", id, inst),
+        (Some(id), true) => format!("inst {}", id),
+        (None, false) => inst.to_string(),
+        (None, true) => String::new(),
+    };
+    match (prefix.is_empty(), host.is_empty()) {
+        (false, false) => format!("{}@{}", prefix, host),
+        (false, true) => prefix,
+        (true, false) => host.to_string(),
+        (true, true) => String::new(),
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DbSessionInfo {
     pub sid: i32,
     pub serial: i32,
     pub username: String,
+    /// Sign-on OS / external auth user (Oracle `v$session.osuser`, Postgres GSSAPI/SSL identity).
+    pub osuser: String,
     pub status: String,
+    /// Sign-on client machine (Oracle `v$session.machine`, Postgres `client_hostname` / `client_addr`).
     pub machine: String,
+    /// RAC / HA node origin (Oracle `inst_id:instance_name@host_name`, Postgres `PRIMARY|STANDBY@server_addr`).
+    pub ha_node: String,
+    /// HA service / backend type (Oracle `v$session.service_name`, Postgres `backend_type`).
+    pub service_name: String,
+    /// Oracle RAC instance ID (when fetched from `GV$SESSION`), used for cross-node `GV$SQL` lookups.
+    pub inst_id: Option<i32>,
     pub program: String,
     pub sql_id: String,
     pub sql_child_number: Option<i32>,
@@ -3743,6 +3918,23 @@ mod tests {
         // Unrelated errors pass through untouched.
         let plain = "ORA-12170: TNS:Connect timeout occurred";
         assert_eq!(OracleConnection::friendly_session_error(plain), plain);
+    }
+
+    #[test]
+    fn format_oracle_ha_node_variants() {
+        assert_eq!(
+            format_oracle_ha_node(Some(1), "orcl1", "exadb01"),
+            "1:orcl1@exadb01"
+        );
+        assert_eq!(format_oracle_ha_node(Some(2), "orcl2", ""), "2:orcl2");
+        assert_eq!(format_oracle_ha_node(Some(1), "", "db01"), "inst 1@db01");
+        assert_eq!(format_oracle_ha_node(Some(3), "", ""), "inst 3");
+        assert_eq!(
+            format_oracle_ha_node(None, "orcl", "host1"),
+            "orcl@host1"
+        );
+        assert_eq!(format_oracle_ha_node(None, "", "host1"), "host1");
+        assert_eq!(format_oracle_ha_node(None, "", ""), "");
     }
 
     #[test]

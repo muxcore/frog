@@ -5148,6 +5148,19 @@ impl App {
                     self.session_manager.active_session_mut().plan_scroll = max;
                 }
             },
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('H')
+                if self.session_view_focus == SessionViewPane::List =>
+            {
+                let s = self.session_manager.active_session_mut();
+                s.session_view_col_scroll = s.session_view_col_scroll.saturating_sub(1);
+            }
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Char('L')
+                if self.session_view_focus == SessionViewPane::List =>
+            {
+                let s = self.session_manager.active_session_mut();
+                let max_col = s.session_view_max_col_scroll;
+                s.session_view_col_scroll = (s.session_view_col_scroll + 1).min(max_col);
+            }
             KeyCode::Left if self.session_view_focus == SessionViewPane::Plan => {
                 self.scroll_session_plan_horizontal(-8);
             }
@@ -6042,6 +6055,12 @@ impl App {
             KeyCode::Char('0') => {
                 self.session_manager.select_perf_query(9, true);
             }
+            KeyCode::Char('[') => {
+                self.session_manager.jump_perf_category(-1);
+            }
+            KeyCode::Char(']') => {
+                self.session_manager.jump_perf_category(1);
+            }
             KeyCode::Enter | KeyCode::Char('r') => {
                 self.session_manager.refresh_performance(false);
             }
@@ -6270,7 +6289,13 @@ impl App {
                 MouseEventKind::ScrollDown => {
                     match self.session_view_focus {
                         SessionViewPane::List => {
-                            self.session_manager.move_session_cursor(1);
+                            if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                                let s = self.session_manager.active_session_mut();
+                                let max_col = s.session_view_max_col_scroll;
+                                s.session_view_col_scroll = (s.session_view_col_scroll + 1).min(max_col);
+                            } else {
+                                self.session_manager.move_session_cursor(1);
+                            }
                         }
                         SessionViewPane::Sql => self.scroll_session_sql(3),
                         SessionViewPane::Plan => {
@@ -6286,7 +6311,12 @@ impl App {
                 MouseEventKind::ScrollUp => {
                     match self.session_view_focus {
                         SessionViewPane::List => {
-                            self.session_manager.move_session_cursor(-1);
+                            if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                                let s = self.session_manager.active_session_mut();
+                                s.session_view_col_scroll = s.session_view_col_scroll.saturating_sub(1);
+                            } else {
+                                self.session_manager.move_session_cursor(-1);
+                            }
                         }
                         SessionViewPane::Sql => self.scroll_session_sql(-3),
                         SessionViewPane::Plan => {
@@ -6300,14 +6330,25 @@ impl App {
                     return true;
                 }
                 MouseEventKind::ScrollLeft => {
-                    if self.session_view_focus == SessionViewPane::Plan {
-                        self.scroll_session_plan_horizontal(-3);
+                    match self.session_view_focus {
+                        SessionViewPane::Plan => self.scroll_session_plan_horizontal(-3),
+                        SessionViewPane::List => {
+                            let s = self.session_manager.active_session_mut();
+                            s.session_view_col_scroll = s.session_view_col_scroll.saturating_sub(1);
+                        }
+                        SessionViewPane::Sql => {}
                     }
                     return true;
                 }
                 MouseEventKind::ScrollRight => {
-                    if self.session_view_focus == SessionViewPane::Plan {
-                        self.scroll_session_plan_horizontal(3);
+                    match self.session_view_focus {
+                        SessionViewPane::Plan => self.scroll_session_plan_horizontal(3),
+                        SessionViewPane::List => {
+                            let s = self.session_manager.active_session_mut();
+                            let max_col = s.session_view_max_col_scroll;
+                            s.session_view_col_scroll = (s.session_view_col_scroll + 1).min(max_col);
+                        }
+                        SessionViewPane::Sql => {}
                     }
                     return true;
                 }
@@ -6342,7 +6383,13 @@ impl App {
                     self.scroll_session_sql(3);
                 } else if self.session_list_area.contains(pos) {
                     self.session_view_focus = SessionViewPane::List;
-                    self.session_manager.move_session_cursor(1);
+                    if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                        let s = self.session_manager.active_session_mut();
+                        let max_col = s.session_view_max_col_scroll;
+                        s.session_view_col_scroll = (s.session_view_col_scroll + 1).min(max_col);
+                    } else {
+                        self.session_manager.move_session_cursor(1);
+                    }
                 }
                 return true;
             }
@@ -6359,7 +6406,12 @@ impl App {
                     self.scroll_session_sql(-3);
                 } else if self.session_list_area.contains(pos) {
                     self.session_view_focus = SessionViewPane::List;
-                    self.session_manager.move_session_cursor(-1);
+                    if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                        let s = self.session_manager.active_session_mut();
+                        s.session_view_col_scroll = s.session_view_col_scroll.saturating_sub(1);
+                    } else {
+                        self.session_manager.move_session_cursor(-1);
+                    }
                 }
                 return true;
             }
@@ -6367,6 +6419,10 @@ impl App {
                 if self.session_plan_area.contains(pos) {
                     self.session_view_focus = SessionViewPane::Plan;
                     self.scroll_session_plan_horizontal(-3);
+                } else if self.session_list_area.contains(pos) {
+                    self.session_view_focus = SessionViewPane::List;
+                    let s = self.session_manager.active_session_mut();
+                    s.session_view_col_scroll = s.session_view_col_scroll.saturating_sub(1);
                 }
                 return true;
             }
@@ -6374,6 +6430,11 @@ impl App {
                 if self.session_plan_area.contains(pos) {
                     self.session_view_focus = SessionViewPane::Plan;
                     self.scroll_session_plan_horizontal(3);
+                } else if self.session_list_area.contains(pos) {
+                    self.session_view_focus = SessionViewPane::List;
+                    let s = self.session_manager.active_session_mut();
+                    let max_col = s.session_view_max_col_scroll;
+                    s.session_view_col_scroll = (s.session_view_col_scroll + 1).min(max_col);
                 }
                 return true;
             }

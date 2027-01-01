@@ -2397,23 +2397,33 @@ fn render_f2_list(
     let cursor = sess
         .session_view_cursor
         .min(db_sessions.len().saturating_sub(1));
-    let (active_only, sort_col, sort_desc) = (
+    let (active_only, sort_col, sort_desc, col_scroll) = (
         sess.session_view_active_only,
         sess.session_view_sort_col,
         sess.session_view_sort_desc,
+        sess.session_view_col_scroll,
     );
     let total_cached = sess.session_list_cache.len();
+    let oracle_is_local_fallback =
+        total_cached > 0 && sess.session_list_cache.iter().all(|s| s.inst_id.is_none());
     let session_view_error = sess.session_view_error.clone();
     let list_loading = sess.session_list_loading;
     let (title_base, headers): (&str, Vec<&str>) = match db_type {
         DbType::Oracle => (
-            "v$session",
+            if oracle_is_local_fallback {
+                "v$session (local)"
+            } else {
+                "gv$session"
+            },
             vec![
                 "SID",
                 "Serial#",
-                "User",
-                "Status",
+                "DB User",
+                "OS User",
                 "Machine",
+                "RAC/Node",
+                "Service",
+                "Status",
                 "Program",
                 "SQL_ID",
                 "Logon Time",
@@ -2425,8 +2435,11 @@ fn render_f2_list(
                 "PID",
                 "—",
                 "User",
-                "State",
+                "Auth User",
                 "Client",
+                "HA Node",
+                "Type",
+                "State",
                 "App",
                 "Query",
                 "Backend Start",
@@ -2455,32 +2468,6 @@ fn render_f2_list(
     } else {
         " · Tab focus · Alt+↑/↓ grow/shrink focused · F11 zoom"
     };
-    let title = format!(
-        " {} — ↑/↓ pick · Enter/e explain · r sql · R/F5 refresh · a: {} · s: {} · Esc back · {}{}{} ",
-        title_base,
-        filter_label,
-        sort_label,
-        refresh_label,
-        if list_loading { " · ⟳" } else { "" },
-        zoom_hint
-    );
-    let header_cells: Vec<String> = headers
-        .iter()
-        .enumerate()
-        .map(|(i, h)| {
-            if Some(i) == sort_col {
-                format!("{}{}", h, if sort_desc { "▼" } else { "▲" })
-            } else {
-                h.to_string()
-            }
-        })
-        .collect();
-    let header = Row::new(header_cells).style(
-        Style::default()
-            .bg(Color::Rgb(40, 40, 60))
-            .fg(Color::White)
-            .add_modifier(Modifier::BOLD),
-    );
 
     // Empty list: show why (privileges / not connected / ACTIVE filter)
     // instead of a bare table — an unexplained empty F2 looks like "no sessions".
@@ -2530,7 +2517,9 @@ fn render_f2_list(
         f.render_widget(p, area);
         return;
     }
-    // Keep the highlighted row visible.
+
+    // Build full 11-column row matrix so widths auto-fit and horizontal
+    // scrolling (`←`/`→`) keeps every column readable on any terminal width.
     let avail = area.height.saturating_sub(4) as usize;
     let start = if avail == 0 {
         0
@@ -2539,28 +2528,167 @@ fn render_f2_list(
     } else {
         0
     };
-    let rows: Vec<Row> = db_sessions
+    let visible_slice: Vec<(usize, Vec<String>)> = db_sessions
         .iter()
         .skip(start)
-        .take(avail)
+        .take(avail.max(1))
         .enumerate()
         .map(|(rel, ds)| {
-            let idx = start + rel;
             let serial = if db_type == DbType::Postgres {
                 String::from("—")
             } else {
                 ds.serial.to_string()
             };
-            let row = Row::new(vec![
-                ds.sid.to_string(),
-                serial,
-                ds.username.clone(),
-                ds.status.clone(),
-                ds.machine.clone(),
-                ds.program.clone(),
-                ds.sql_id.clone(),
-                ds.logon_time.clone(),
-            ]);
+            let osuser = if ds.osuser.is_empty() {
+                String::from("—")
+            } else {
+                ds.osuser.clone()
+            };
+            let ha_node = if ds.ha_node.is_empty() {
+                String::from("—")
+            } else {
+                ds.ha_node.clone()
+            };
+            let service = if ds.service_name.is_empty() {
+                String::from("—")
+            } else {
+                ds.service_name.clone()
+            };
+            (
+                start + rel,
+                vec![
+                    ds.sid.to_string(),
+                    serial,
+                    ds.username.clone(),
+                    osuser,
+                    ds.machine.clone(),
+                    ha_node,
+                    service,
+                    ds.status.clone(),
+                    ds.program.clone(),
+                    ds.sql_id.clone(),
+                    ds.logon_time.clone(),
+                ],
+            )
+        })
+        .collect();
+
+    let total_cols = headers.len();
+    let header_cells: Vec<String> = headers
+        .iter()
+        .enumerate()
+        .map(|(i, h)| {
+            if Some(i) == sort_col {
+                format!("{}{}", h, if sort_desc { "▼" } else { "▲" })
+            } else {
+                h.to_string()
+            }
+        })
+        .collect();
+    // Compute ideal column widths across the FULL filtered/sorted session list
+    // (not just the visible viewport) so vertical scrolling never causes
+    // columns or horizontal scroll windows to jump between frames.
+    let mut ideal: Vec<usize> = header_cells
+        .iter()
+        .map(|h| UnicodeWidthStr::width(h.as_str()).max(5))
+        .collect();
+    for ds in &db_sessions {
+        let sid_s = ds.sid.to_string();
+        let serial_s = if db_type == DbType::Postgres {
+            "—".to_string()
+        } else {
+            ds.serial.to_string()
+        };
+        let osuser_s = if ds.osuser.is_empty() {
+            "—"
+        } else {
+            ds.osuser.as_str()
+        };
+        let ha_s = if ds.ha_node.is_empty() {
+            "—"
+        } else {
+            ds.ha_node.as_str()
+        };
+        let svc_s = if ds.service_name.is_empty() {
+            "—"
+        } else {
+            ds.service_name.as_str()
+        };
+        let vals: [&str; 11] = [
+            sid_s.as_str(),
+            serial_s.as_str(),
+            ds.username.as_str(),
+            osuser_s,
+            ds.machine.as_str(),
+            ha_s,
+            svc_s,
+            ds.status.as_str(),
+            ds.program.as_str(),
+            ds.sql_id.as_str(),
+            ds.logon_time.as_str(),
+        ];
+        for (ci, raw) in vals.iter().enumerate() {
+            let w = UnicodeWidthStr::width(clean_cell(raw).as_str());
+            if w > ideal[ci] {
+                ideal[ci] = w;
+            }
+        }
+    }
+    for w in &mut ideal {
+        *w = (*w + 1).clamp(6, 36);
+    }
+
+    let avail_width = area.width.saturating_sub(4) as usize;
+    // Smallest starting column where all remaining columns fit on screen.
+    // Equals 0 whenever all columns already fit, preventing right-scroll from
+    // hiding column 0 unnecessarily.
+    let max_col_scroll = (0..total_cols)
+        .find(|&start_c| {
+            visible_col_range_fit(total_cols, start_c, &ideal, avail_width.max(20)).end
+                >= total_cols
+        })
+        .unwrap_or(total_cols.saturating_sub(1));
+    let col_off = col_scroll.min(max_col_scroll);
+    {
+        let s_mut = sm.active_session_mut();
+        s_mut.session_view_max_col_scroll = max_col_scroll;
+        if s_mut.session_view_col_scroll > max_col_scroll {
+            s_mut.session_view_col_scroll = max_col_scroll;
+        }
+    }
+    let range = visible_col_range_fit(total_cols, col_off, &ideal, avail_width.max(20));
+
+    let col_hint = if range.start > 0 || range.end < total_cols {
+        format!(" [cols {}-{}/{} ←/→]", range.start + 1, range.end, total_cols)
+    } else {
+        String::new()
+    };
+    let title = format!(
+        " {}{} — ↑/↓ pick · Enter/e explain · r sql · R/F5 refresh · a: {} · s: {} · Esc back · {}{}{} ",
+        title_base,
+        col_hint,
+        filter_label,
+        sort_label,
+        refresh_label,
+        if list_loading { " · ⟳" } else { "" },
+        zoom_hint
+    );
+
+    let header = Row::new(header_cells[range.clone()].to_vec()).style(
+        Style::default()
+            .bg(Color::Rgb(40, 40, 60))
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD),
+    );
+
+    let rows: Vec<Row> = visible_slice
+        .into_iter()
+        .map(|(idx, cells)| {
+            let visible_cells: Vec<String> = cells[range.clone()]
+                .iter()
+                .map(|c| clean_cell(c))
+                .collect();
+            let row = Row::new(visible_cells);
             if idx == cursor {
                 row.style(
                     Style::default()
@@ -2574,26 +2702,19 @@ fn render_f2_list(
         })
         .collect();
 
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Length(6),
-            Constraint::Length(8),
-            Constraint::Length(10),
-            Constraint::Length(10),
-            Constraint::Length(12),
-            Constraint::Length(18),
-            Constraint::Length(14),
-            Constraint::Length(20),
-        ],
-    )
-    .header(header)
-    .block(
-        Block::default()
-            .title(title)
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(f2_border(focused))),
-    );
+    let widths: Vec<Constraint> = ideal[range.clone()]
+        .iter()
+        .map(|&w| Constraint::Length(w as u16))
+        .collect();
+
+    let table = Table::new(rows, widths)
+        .header(header)
+        .block(
+            Block::default()
+                .title(title)
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(f2_border(focused))),
+        );
 
     f.render_widget(table, area);
     let _ = layout;
@@ -4885,5 +5006,89 @@ mod tests {
                 "missing default filename at {w}x{h}"
             );
         }
+    }
+
+    #[test]
+    fn session_browser_renders_osuser_machine_rac_node_and_scrolls_columns() {
+        let mut sm = SessionManager::new();
+        sm.sessions[0].session_list_cache = vec![crate::db::connection::DbSessionInfo {
+            sid: 42,
+            serial: 1001,
+            username: "APP_USER".into(),
+            osuser: "jsmith".into(),
+            status: "ACTIVE".into(),
+            machine: "workstation-07".into(),
+            ha_node: "2:prod2@exadb02".into(),
+            service_name: "PROD_RW".into(),
+            inst_id: Some(2),
+            program: "jdbc-thin".into(),
+            sql_id: "abc123def4567".into(),
+            sql_child_number: Some(0),
+            logon_time: "2027-01-01 12:00:00".into(),
+        }];
+
+        let layout = SessionViewLayout {
+            list_pct: 55,
+            sql_height: 6,
+            focus: SessionViewPane::List,
+            maximized: None,
+        };
+
+        // Wide terminal displays sign-on user, machine, RAC node, and HA service.
+        let mut wide = Terminal::new(TestBackend::new(180, 24)).unwrap();
+        wide.draw(|f| {
+            render_session_overview(&mut sm, layout, f, f.area());
+        })
+        .unwrap();
+        let mut wide_txt = String::new();
+        for y in 0..wide.backend().buffer().area.height {
+            for x in 0..wide.backend().buffer().area.width {
+                wide_txt.push_str(wide.backend().buffer()[(x, y)].symbol());
+            }
+        }
+        assert!(wide_txt.contains("gv$session"));
+        assert!(wide_txt.contains("OS User"));
+        assert!(wide_txt.contains("jsmith"));
+        assert!(wide_txt.contains("workstation-07"));
+        assert!(wide_txt.contains("RAC/Node"));
+        assert!(wide_txt.contains("2:prod2@exadb02"));
+        assert!(wide_txt.contains("PROD_RW"));
+        // All 11 columns fit on the wide terminal, so max_col_scroll must be 0
+        // (pressing → must not scroll column 0 off-screen unnecessarily).
+        assert_eq!(sm.sessions[0].session_view_max_col_scroll, 0);
+
+        // Narrow terminal shows column scroll indicator and responds to session_view_col_scroll.
+        sm.sessions[0].session_view_col_scroll = 5;
+        let mut narrow = Terminal::new(TestBackend::new(90, 20)).unwrap();
+        narrow
+            .draw(|f| {
+                render_session_overview(&mut sm, layout, f, f.area());
+            })
+            .unwrap();
+        let mut narrow_txt = String::new();
+        for y in 0..narrow.backend().buffer().area.height {
+            for x in 0..narrow.backend().buffer().area.width {
+                narrow_txt.push_str(narrow.backend().buffer()[(x, y)].symbol());
+            }
+        }
+        assert!(narrow_txt.contains("2:prod2@exadb02"));
+        assert!(narrow_txt.contains("cols 6-"));
+        assert!(sm.sessions[0].session_view_max_col_scroll > 0);
+
+        // Local v$session fallback (inst_id = None) reflects accurately in title.
+        sm.sessions[0].session_list_cache[0].inst_id = None;
+        let mut local = Terminal::new(TestBackend::new(140, 20)).unwrap();
+        local
+            .draw(|f| {
+                render_session_overview(&mut sm, layout, f, f.area());
+            })
+            .unwrap();
+        let mut local_txt = String::new();
+        for y in 0..local.backend().buffer().area.height {
+            for x in 0..local.backend().buffer().area.width {
+                local_txt.push_str(local.backend().buffer()[(x, y)].symbol());
+            }
+        }
+        assert!(local_txt.contains("v$session (local)"));
     }
 }

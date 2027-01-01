@@ -1364,6 +1364,11 @@ pub struct Session {
     pub exec_lock: Arc<Mutex<()>>,
     /// F2 browser: index of the highlighted session row.
     pub session_view_cursor: usize,
+    /// F2 browser: horizontal column scroll offset (`←`/`→` or `h`/`l`).
+    pub session_view_col_scroll: usize,
+    /// F2 browser: maximum useful horizontal column scroll offset for the last
+    /// rendered viewport width (0 when all columns already fit on screen).
+    pub session_view_max_col_scroll: usize,
     /// F2 browser: when true, only ACTIVE sessions are shown (`a` toggles).
     pub session_view_active_only: bool,
     /// F2 browser: sorted column index (0..SESSION_VIEW_COL_COUNT), None = DB order (`s` cycles).
@@ -2311,6 +2316,8 @@ impl Session {
             conn_seq: 0,
             exec_lock: Arc::new(Mutex::new(())),
             session_view_cursor: 0,
+            session_view_col_scroll: 0,
+            session_view_max_col_scroll: 0,
             session_view_active_only: false,
             session_view_sort_col: None,
             session_view_sort_desc: false,
@@ -4751,7 +4758,7 @@ impl SessionManager {
 
     /// Number of visible columns in the F2 session browser (shared by
     /// Oracle + Postgres layouts, so `s` cycling is stable across backends).
-    pub const SESSION_VIEW_COL_COUNT: usize = 8;
+    pub const SESSION_VIEW_COL_COUNT: usize = 11;
 
     /// Whether a session row counts as ACTIVE (Oracle `ACTIVE` / Postgres
     /// `active`, case-insensitive).
@@ -4765,12 +4772,15 @@ impl SessionManager {
         match col {
             0 => "SID",
             1 => "Serial#",
-            2 => "User",
-            3 => "Status",
+            2 => "DB User",
+            3 => "OS User",
             4 => "Machine",
-            5 => "Program",
-            6 => "SQL_ID",
-            7 => "Logon Time",
+            5 => "RAC/Node",
+            6 => "Service",
+            7 => "Status",
+            8 => "Program",
+            9 => "SQL_ID",
+            10 => "Logon Time",
             _ => "?",
         }
     }
@@ -4790,11 +4800,14 @@ impl SessionManager {
             0 => a.sid.cmp(&b.sid),
             1 => a.serial.cmp(&b.serial),
             2 => cmp_ci(&a.username, &b.username),
-            3 => cmp_ci(&a.status, &b.status),
+            3 => cmp_ci(&a.osuser, &b.osuser),
             4 => cmp_ci(&a.machine, &b.machine),
-            5 => cmp_ci(&a.program, &b.program),
-            6 => cmp_ci(&a.sql_id, &b.sql_id),
-            7 => a.logon_time.cmp(&b.logon_time),
+            5 => cmp_ci(&a.ha_node, &b.ha_node),
+            6 => cmp_ci(&a.service_name, &b.service_name),
+            7 => cmp_ci(&a.status, &b.status),
+            8 => cmp_ci(&a.program, &b.program),
+            9 => cmp_ci(&a.sql_id, &b.sql_id),
+            10 => a.logon_time.cmp(&b.logon_time),
             _ => std::cmp::Ordering::Equal,
         }
     }
@@ -5049,6 +5062,8 @@ impl SessionManager {
             let s = &mut self.sessions[idx];
             s.mode = SessionMode::SessionView;
             s.session_view_cursor = 0;
+            s.session_view_col_scroll = 0;
+            s.session_view_max_col_scroll = 0;
             s.session_view_active_only = false;
             s.session_view_sort_col = None;
             s.session_view_sort_desc = false;
@@ -6813,16 +6828,24 @@ impl SessionManager {
     /// filling the viewport several times over.
     pub const PERF_MAX_ROWS: usize = 100;
 
-    /// Error fragments meaning "this DBA view is not visible to us" (missing
-    /// grant / object). Used to run the cheaper fallback SQL directly on
-    /// later refreshes instead of paying for the failing primary every tick.
+    /// Error fragments meaning "this DBA view/column/extension is not visible
+    /// or not supported on this DB version" (missing grant, missing extension,
+    /// older server version, or non-Exadata column). Used to run the cheaper
+    /// fallback SQL directly on later refreshes instead of paying for the
+    /// failing primary every tick.
     fn perf_is_priv_error(err_txt: &str) -> bool {
+        let lower = err_txt.to_ascii_lowercase();
         err_txt.contains("ORA-00942")
             || err_txt.contains("ORA-01031")
+            || err_txt.contains("ORA-00904")
             || err_txt.contains("42P01")
             || err_txt.contains("42501")
-            || err_txt.to_ascii_lowercase().contains("does not exist")
-            || err_txt.to_ascii_lowercase().contains("permission denied")
+            || err_txt.contains("42703")
+            || err_txt.contains("42883")
+            || lower.contains("does not exist")
+            || lower.contains("permission denied")
+            || lower.contains("invalid identifier")
+            || lower.contains("no function matches")
     }
 
     /// Enter the F6 Performance dashboard and kick off an initial snapshot +
@@ -6856,6 +6879,36 @@ impl SessionManager {
         let cur = self.sessions[idx].perf_cursor as isize;
         let next = cur.saturating_add(delta).clamp(0, count as isize - 1) as usize;
         self.select_perf_query(next, false);
+    }
+
+    /// Jump to the first query of the next (`dir > 0`, `]`) or previous
+    /// (`dir < 0`, `[`) category in the F6 DBA query catalog.
+    pub fn jump_perf_category(&mut self, dir: isize) {
+        let specs = perf::perf_queries_for(self.active_db_type());
+        if specs.is_empty() {
+            return;
+        }
+        let mut starts: Vec<usize> = Vec::new();
+        for (i, spec) in specs.iter().enumerate() {
+            if i == 0 || specs[i - 1].category != spec.category {
+                starts.push(i);
+            }
+        }
+        if starts.len() <= 1 {
+            return;
+        }
+        let cur = self.sessions[self.active_idx]
+            .perf_cursor
+            .min(specs.len() - 1);
+        let cur_group = starts.iter().rposition(|&s| s <= cur).unwrap_or(0);
+        let target_group = if dir >= 0 {
+            (cur_group + 1) % starts.len()
+        } else if cur_group == 0 {
+            starts.len() - 1
+        } else {
+            cur_group - 1
+        };
+        self.select_perf_query(starts[target_group], false);
     }
 
     /// Jump directly to DBA query `query_idx`. When `force_run` is true (e.g.
@@ -6933,7 +6986,18 @@ impl SessionManager {
         };
         if due {
             self.ui_dirty = true;
-            self.refresh_performance(true);
+            // Heavy / cell-interconnect views opt out of auto-refresh so live
+            // polling still updates the top telemetry strip without hammering
+            // storage cells or large relation sizing functions.
+            let specs = perf::perf_queries_for(self.active_db_type());
+            let cursor = self.sessions[idx]
+                .perf_cursor
+                .min(specs.len().saturating_sub(1));
+            let run_query = specs
+                .get(cursor)
+                .map(|s| s.allow_auto_refresh)
+                .unwrap_or(true);
+            self.refresh_performance_with_opts(true, run_query);
         }
     }
 
@@ -6948,6 +7012,10 @@ impl SessionManager {
     /// optionally refresh the top health snapshot (skipped unless the F6 view
     /// is actually visible, so background ticks never move bytes).
     pub fn refresh_performance(&mut self, include_snapshot: bool) {
+        self.refresh_performance_with_opts(include_snapshot, true);
+    }
+
+    fn refresh_performance_with_opts(&mut self, include_snapshot: bool, run_query: bool) {
         let idx = self.active_idx;
         let include_snapshot =
             include_snapshot && self.sessions[idx].mode == SessionMode::Performance;
@@ -6959,8 +7027,8 @@ impl SessionManager {
         let query_idx = self.sessions[idx].perf_cursor.min(specs.len() - 1);
         let spec = specs[query_idx];
         let conn = self.active_connection();
-        // A cached privilege failure means the primary is known-bad: run the
-        // fallback directly (one query instead of primary-then-fallback).
+        // A cached privilege/compat failure means the primary is known-bad: run
+        // the fallback directly (one query instead of primary-then-fallback).
         let use_fallback = self.sessions[idx].perf_fallback_cache.contains(&query_idx)
             && spec.fallback_sql.is_some();
 
@@ -6986,12 +7054,14 @@ impl SessionManager {
                     query_idx,
                     snapshot: include_snapshot
                         .then(|| Err("Not connected. Use Ctrl+O to connect.".into())),
-                    query_result: Some(QueryRow::error(
-                        "Not connected. Use Ctrl+O to connect.".into(),
-                        0,
-                        0,
-                        Self::PERF_MAX_ROWS,
-                    )),
+                    query_result: run_query.then(|| {
+                        QueryRow::error(
+                            "Not connected. Use Ctrl+O to connect.".into(),
+                            0,
+                            0,
+                            Self::PERF_MAX_ROWS,
+                        )
+                    }),
                     used_fallback: false,
                     priv_failed: false,
                 });
@@ -7010,6 +7080,19 @@ impl SessionManager {
             } else {
                 None
             };
+
+            if !run_query {
+                let _ = tx.send(PerfMsg {
+                    sid,
+                    req,
+                    query_idx,
+                    snapshot,
+                    query_result: None,
+                    used_fallback: false,
+                    priv_failed: false,
+                });
+                return;
+            }
 
             let mut qr;
             let mut priv_failed = false;
@@ -7030,10 +7113,13 @@ impl SessionManager {
                         qr = c.execute_query(fb, Self::PERF_MAX_ROWS);
                     }
                 }
-                if qr.is_error && c.db_type() == DbType::Oracle {
-                    if let Some(msg) = qr.error_msg.take() {
-                        qr.error_msg = Some(perf_oracle_error_hint(&msg));
-                    }
+            }
+            if qr.is_error {
+                if let Some(msg) = qr.error_msg.take() {
+                    qr.error_msg = Some(match c.db_type() {
+                        DbType::Oracle => perf_oracle_error_hint(&msg),
+                        DbType::Postgres => perf_postgres_error_hint(&msg),
+                    });
                 }
             }
 
@@ -7100,9 +7186,22 @@ impl SessionManager {
 fn perf_oracle_error_hint(msg: &str) -> String {
     if msg.contains("ORA-00942") || msg.contains("ORA-01031") {
         format!(
-            "{}\n\nHint: Performance queries read V$ dynamic views (V$SESSION, V$SQL, \
-             V$SESSTAT, V$PROCESS, V$SGAINFO). Ask your DBA for:\n  \
+            "{}\n\nHint: Performance queries read V$/GV$ dynamic views (V$SESSION, V$SQL, \
+             V$SESSTAT, V$PROCESS, V$SGAINFO, V$OSSTAT, V$CELL). Ask your DBA for:\n  \
              GRANT SELECT_CATALOG_ROLE TO <your_user>;",
+            msg
+        )
+    } else {
+        msg.to_string()
+    }
+}
+
+fn perf_postgres_error_hint(msg: &str) -> String {
+    if msg.contains("42501") || msg.to_ascii_lowercase().contains("permission denied") {
+        format!(
+            "{}\n\nHint: PostgreSQL performance views (pg_stat_io, pg_stat_replication, \
+             pg_stat_statements, pg_settings) require monitoring privileges. Ask your DBA for:\n  \
+             GRANT pg_monitor TO <your_user>;",
             msg
         )
     } else {
@@ -7133,8 +7232,24 @@ mod tests {
         assert!(SessionManager::perf_is_priv_error(
             "ERROR: relation \"x\" does not exist (42P01)"
         ));
+        assert!(SessionManager::perf_is_priv_error(
+            "ORA-00904: \"IO_CELL_OFFLOAD_ELIGIBLE_BYTES\": invalid identifier"
+        ));
+        assert!(SessionManager::perf_is_priv_error(
+            "ERROR: column \"num_timed\" does not exist (42703)"
+        ));
+        assert!(SessionManager::perf_is_priv_error(
+            "ERROR: function pg_sys_cpu_usage_info() does not exist (42883)"
+        ));
         assert!(!SessionManager::perf_is_priv_error("ORA-12170: TNS timeout"));
         assert!(!SessionManager::perf_is_priv_error("connection refused"));
+
+        let pg_hint = perf_postgres_error_hint("ERROR: permission denied for view pg_stat_io (42501)");
+        assert!(pg_hint.contains("GRANT pg_monitor"));
+        assert_eq!(
+            perf_postgres_error_hint("connection closed"),
+            "connection closed"
+        );
     }
 
     fn fake_group(key: &str, objects: Vec<ExplorerTable>) -> ExplorerGroup {
@@ -7952,8 +8067,12 @@ mod tests {
             sid,
             serial: sid * 10,
             username: username.into(),
+            osuser: format!("os_{}", username.to_ascii_lowercase()),
             status: status.into(),
-            machine: "host".into(),
+            machine: format!("client-{}.corp", sid),
+            ha_node: format!("1:orcl1@dbnode{}", (sid % 2) + 1),
+            service_name: "PROD_RW".into(),
+            inst_id: Some(1),
             program: "prog".into(),
             sql_id: String::new(),
             sql_child_number: None,
@@ -8048,6 +8167,69 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![30, 10, 20]
         );
+    }
+
+    #[test]
+    fn session_sort_supports_osuser_machine_and_ha_node() {
+        let mut sm = SessionManager::new();
+        let mut s1 = fake_session_info(1, "APP", "ACTIVE");
+        s1.osuser = "zoe".into();
+        s1.machine = "web-02".into();
+        s1.ha_node = "2:prod2@exadb02".into();
+        s1.service_name = "PROD_RO".into();
+
+        let mut s2 = fake_session_info(2, "APP", "ACTIVE");
+        s2.osuser = "alice".into();
+        s2.machine = "web-01".into();
+        s2.ha_node = "1:prod1@exadb01".into();
+        s2.service_name = "PROD_RW".into();
+
+        sm.sessions[0].session_list_cache = vec![s1, s2];
+
+        // Col 3: OS User
+        sm.sessions[0].session_view_sort_col = Some(3);
+        sm.sessions[0].session_view_sort_desc = false;
+        assert_eq!(
+            sm.visible_session_list().iter().map(|s| s.osuser.as_str()).collect::<Vec<_>>(),
+            vec!["alice", "zoe"]
+        );
+
+        // Col 4: Machine
+        sm.sessions[0].session_view_sort_col = Some(4);
+        assert_eq!(
+            sm.visible_session_list().iter().map(|s| s.machine.as_str()).collect::<Vec<_>>(),
+            vec!["web-01", "web-02"]
+        );
+
+        // Col 5: RAC/Node
+        sm.sessions[0].session_view_sort_col = Some(5);
+        assert_eq!(
+            sm.visible_session_list().iter().map(|s| s.ha_node.as_str()).collect::<Vec<_>>(),
+            vec!["1:prod1@exadb01", "2:prod2@exadb02"]
+        );
+
+        // Col 6: Service
+        sm.sessions[0].session_view_sort_col = Some(6);
+        assert_eq!(
+            sm.visible_session_list().iter().map(|s| s.service_name.as_str()).collect::<Vec<_>>(),
+            vec!["PROD_RO", "PROD_RW"]
+        );
+    }
+
+    #[test]
+    fn jump_perf_category_cycles_all_categories() {
+        let mut sm = SessionManager::new();
+        assert_eq!(sm.sessions[0].perf_cursor, 0); // Core
+        sm.jump_perf_category(1);
+        assert_eq!(sm.sessions[0].perf_cursor, 10); // Diagnostics
+        sm.jump_perf_category(1);
+        assert_eq!(sm.sessions[0].perf_cursor, 14); // OsHost
+        sm.jump_perf_category(1);
+        assert_eq!(sm.sessions[0].perf_cursor, 16); // Exadata
+        sm.jump_perf_category(1);
+        assert_eq!(sm.sessions[0].perf_cursor, 0); // Wraps back to Core
+        sm.jump_perf_category(-1);
+        assert_eq!(sm.sessions[0].perf_cursor, 16); // Wraps backwards to Exadata
     }
 
     #[test]

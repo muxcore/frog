@@ -1113,8 +1113,9 @@ fn render_perf_query_list(
     area: Rect,
 ) {
     let title = format!(
-        " {}DBA Queries (1-0/↑↓ pick · Enter run · s→editor){} ",
+        " {}DBA Queries ({} · 1-0/↑↓/[] cat · Enter run · s→editor){} ",
         if focused { "▸ " } else { "" },
+        specs.len(),
         if maximized { " [MAX]" } else { "" }
     );
     let block = Block::default()
@@ -1148,7 +1149,13 @@ fn render_perf_query_list(
     let mut items: Vec<Line> = Vec::with_capacity(avail);
     for (idx, spec) in specs.iter().enumerate().skip(start).take(avail.max(1)) {
         let selected = idx == cursor;
-        let key_num = if idx == 9 { 0 } else { idx + 1 };
+        let key_tag = if idx < 9 {
+            format!("[{}] ", idx + 1)
+        } else if idx == 9 {
+            "[0] ".to_string()
+        } else {
+            "  · ".to_string()
+        };
         let has_cache = sess.perf_results.contains_key(&idx);
         let badge_col = perf_badge_color(spec.badge);
 
@@ -1169,7 +1176,7 @@ fn render_perf_query_list(
                 Style::default().fg(Color::Cyan).bg(row_bg),
             ),
             Span::styled(
-                format!("[{}] ", key_num),
+                key_tag,
                 Style::default().fg(Color::DarkGray).bg(row_bg),
             ),
             Span::styled(
@@ -1201,22 +1208,44 @@ fn render_perf_query_list(
 
     f.render_widget(Paragraph::new(items), list_rect);
 
+    if specs.len() > avail.max(1) && area.height >= 5 {
+        let max_scroll = specs.len().saturating_sub(avail.max(1)).max(1);
+        let mut vstate = ScrollbarState::new(max_scroll).position(start.min(max_scroll));
+        f.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .thumb_style(Style::default().fg(Color::Cyan)),
+            area,
+            &mut vstate,
+        );
+    }
+
     if let (Some(drect), Some(spec)) = (desc_rect, specs.get(cursor)) {
-        let desc = Paragraph::new(format!("ⓘ {}", spec.description))
-            .wrap(Wrap { trim: true })
-            .style(Style::default().fg(Color::DarkGray));
+        let refresh_note = if spec.allow_auto_refresh {
+            ""
+        } else {
+            " [manual-only]"
+        };
+        let desc = Paragraph::new(format!(
+            "ⓘ [{}]{} {}",
+            spec.category.label(),
+            refresh_note,
+            spec.description
+        ))
+        .wrap(Wrap { trim: true })
+        .style(Style::default().fg(Color::DarkGray));
         f.render_widget(desc, drect);
     }
 }
 
 fn perf_badge_color(badge: &str) -> Color {
     match badge {
-        "LOCK" => Color::LightRed,
-        "CPU" => Color::Green,
-        "SQL" => Color::Cyan,
-        "MEM" | "PGA" => Color::Magenta,
-        "WAIT" => Color::Yellow,
-        "TBS" | "SIZE" | "I/O" => Color::LightBlue,
+        "LOCK" | "LCK+" => Color::LightRed,
+        "CPU" | "OS" | "RAC" | "REPL" => Color::Green,
+        "SQL" | "RATE" | "TIME" => Color::Cyan,
+        "MEM" | "PGA" | "TEMP" => Color::Magenta,
+        "WAIT" | "PROG" | "LIM" => Color::Yellow,
+        "TBS" | "SIZE" | "I/O" | "IO+" | "WAL" | "CKPT" | "UIDX" => Color::LightBlue,
+        "EXA" | "CELL" => Color::LightMagenta,
         _ => Color::White,
     }
 }
@@ -1236,7 +1265,15 @@ fn render_perf_results_pane(
     let qr_opt = sess.perf_results.get(&cursor);
 
     let auto_note = if sess.perf_auto_refresh {
-        "auto:5s(a)"
+        if specs
+            .get(cursor)
+            .map(|s| !s.allow_auto_refresh)
+            .unwrap_or(false)
+        {
+            "auto:snap-only(a)"
+        } else {
+            "auto:30s(a)"
+        }
     } else {
         "auto:off(a)"
     };
@@ -1311,10 +1348,14 @@ fn render_perf_results_pane(
     }
 
     if qr.columns.is_empty() || qr.rows.is_empty() {
-        let empty_hint = if specs.get(cursor).map(|s| s.badge) == Some("LOCK") {
-            "✔ Zero blocking or waiting sessions right now."
-        } else {
-            "No rows returned right now."
+        let empty_hint = match specs.get(cursor).map(|s| s.badge) {
+            Some("LOCK") => "✔ Zero blocking or waiting sessions right now.",
+            Some("PROG") => "✔ No active VACUUM, CREATE INDEX, or ANALYZE operations right now.",
+            Some("EXA") | Some("CELL") => {
+                "No Exadata cell / Smart Scan activity recorded (or non-Exadata instance)."
+            }
+            Some("REPL") => "No active streaming standbys or replication slots on this node.",
+            _ => "No rows returned right now.",
         };
         let block = Block::default()
             .title(format!(
@@ -1624,5 +1665,38 @@ mod tests {
         assert!(text.contains("Top CPU Consuming Sessions"));
         assert!(text.contains("85.0%"));
         assert!(text.contains('█'));
+    }
+
+    #[test]
+    fn performance_dashboard_renders_exadata_manual_query_and_category() {
+        let mut sm = SessionManager::new();
+        {
+            let sess = &mut sm.sessions[0];
+            sess.is_connected = true;
+            sess.perf_auto_refresh = true;
+            // Index 19: Exadata Storage Cells (v$cell), allow_auto_refresh = false.
+            sess.perf_cursor = 19;
+        }
+        let layout = PerfLayout {
+            split_pct: 36,
+            focus: PerfPane::Queries,
+            maximized: false,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(130, 24)).unwrap();
+        terminal
+            .draw(|f| {
+                render_performance(&sm, ResultFormat::Table, layout, f, f.area());
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let mut text = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                text.push_str(buf[(x, y)].symbol());
+            }
+        }
+        assert!(text.contains("EXADATA"));
+        assert!(text.contains("[manual-only]"));
+        assert!(text.contains("auto:snap-only(a)"));
     }
 }
